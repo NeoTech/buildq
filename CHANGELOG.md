@@ -1,5 +1,10 @@
 # Changelog
 
+## Not released
+
+- `buildq top` ends when its terminal is gone. It stayed, and used a whole
+  processor.
+
 ## 0.1.0
 
 First version.

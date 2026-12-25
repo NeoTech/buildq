@@ -64,6 +64,10 @@ impl Term {
         let size = libc::winsize { ws_row: 15, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
         assert_eq!(unsafe { libc::openpty(&mut a, &mut b, null, null.cast(), &raw const size as *mut _) }, 0);
         let (screen, side) = unsafe { (fs::File::from_raw_fd(a), fs::File::from_raw_fd(b)) };
+        // The program must not hold the other side of its own terminal.
+        for f in [&screen, &side] {
+            unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
         let before = settings(&side);
         let mut c = buildq(dir, &["top"]);
         if panic {
@@ -129,6 +133,24 @@ fn every_way_out_restores_the_terminal() {
         };
         assert_eq!((s.signal(), s.success()), (want, want.is_none()));
         assert_eq!(settings(&t.side), before, "{way:?}");
+    }
+}
+
+/// A closed window or a tmux server that ended: no program may stay behind.
+#[test]
+fn it_ends_when_the_terminal_goes_away() {
+    let dir = lab("top-gone");
+    for wait in [0, 30, 120, 260] {
+        let (mut t, _) = Term::open(&dir, false);
+        t.until("Running");
+        std::thread::sleep(Duration::from_millis(wait));
+        let null = || fs::File::open("/dev/null").unwrap();
+        (t.side, t.screen) = (null(), null());
+        let begin = Instant::now();
+        while t.child.try_wait().unwrap().is_none() {
+            assert!(begin.elapsed() < Duration::from_secs(20), "it still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

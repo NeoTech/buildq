@@ -436,7 +436,9 @@ fn a_frozen_waiter_does_not_hold_up_the_queue() {
     let lab = Lab::new("frozen").set("BUILDQ_MAX_RUNS", 1);
     let mut a = lab.sh("until [ -e $DIR/go ]; do sleep 0.02; done");
     lab.until_status("running  1");
-    let mut b = lab.sh("true");
+    // Its own process group: Linux drops a SIGTSTP for a group without a parent
+    // in its session, and that is what the tests are on a machine without a terminal.
+    let mut b = Kill(lab.cmd(&["sh", "-c", "true"]).process_group(0).spawn().unwrap());
     lab.until_status("waiting  1");
     let keeper = child_of(b.0.id());
     // Its few moments with the internal lock are possible here, so let it wait.

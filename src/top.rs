@@ -783,6 +783,13 @@ pub fn watch(cfg: &Config, error: Option<&str>) -> Result<Exit, String> {
         return Err("top needs a terminal; use `buildq top --once`".into());
     }
     let signals = sys::Signals::take().map_err(|e| format!("signals: {e}"))?;
+    // Without its terminal, the library that reads the keys never comes back and uses a whole
+    // processor, and we would not see a signal. So another thread ends the program then.
+    let gone = || {
+        sys::wait_for_hangup(std::io::stdin().as_raw_fd());
+        std::process::exit(128 + libc::SIGHUP);
+    };
+    std::thread::Builder::new().name("hangup".into()).spawn(gone).map_err(|e| format!("cannot start a thread: {e}"))?;
     // This also makes a panic restore the terminal before it prints.
     let mut terminal = ratatui::try_init().map_err(|e| format!("cannot use the terminal: {e}"))?;
     let result = watch_loop(cfg, error, &signals, &mut terminal);

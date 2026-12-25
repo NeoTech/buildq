@@ -189,6 +189,18 @@ pub fn poll<const N: usize>(fds: [RawFd; N], timeout_ms: u64) -> [bool; N] {
     p.map(|p| n > 0 && p.revents != 0)
 }
 
+/// Wait until the other side of a terminal is gone.
+#[cfg(feature = "tui")]
+pub fn wait_for_hangup(fd: RawFd) {
+    // No events: the kernel reports a hangup in any case.
+    let mut p = libc::pollfd { fd, events: 0, revents: 0 };
+    while unsafe { libc::poll(&mut p, 1, -1) } < 1 {
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
 // ---- signals ---------------------------------------------------------------
 
 /// Signals that are passed on to the build.
