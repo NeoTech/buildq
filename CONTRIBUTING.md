@@ -1,0 +1,42 @@
+# Contributing
+
+Bug reports and changes are welcome. For a larger change, open an issue first.
+
+## Test
+
+You need Linux. These four commands must pass; the CI runs the same ones:
+
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+    cargo test
+    cargo test --no-default-features
+
+- `tests/builds.rs` starts real processes and waits for them. It takes 20 to 60
+  seconds. The tests use their own state folder and their own settings, so they do
+  not touch your running builds.
+- Each test uses at most 4 threads. On a busy machine, run
+  `cargo test -- --test-threads=2`.
+- One test is about the memory limit. Without a systemd user session it cannot
+  check it and passes.
+- To try the program by hand without touching your own pool, set `BUILDQ_DIR`,
+  `BUILDQ_LOG` and `BUILDQ_CONFIG` to other places.
+
+## Rules
+
+- **No new dependency without a reason.** The core needs only `libc`. The view may
+  use `ratatui`, behind the feature `tui`. Say in the pull request why the new one
+  is worth it.
+- No panic on anything that a user can cause. The lints in `Cargo.toml` refuse
+  `unwrap`, `expect` and indexing outside the tests.
+- All `unsafe` code is in `src/sys.rs`.
+- A change of the pool or of the queue needs a test in `tests/builds.rs`, and a
+  word in `DESIGN.md` about why it is safe.
+- Text from outside (commands, folder names, logs) goes through `clean` before it
+  is shown.
+- Simple English in the texts. Only numbers that somebody measured.
+- Add a line to `CHANGELOG.md`.
+
+Debug builds of `buildq top` panic on purpose if `BUILDQ_TEST_PANIC` is set. A
+test uses it to see that the terminal comes back.
+
+Your contribution is under the Apache License 2.0, as the rest.

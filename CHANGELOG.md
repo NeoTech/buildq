@@ -1,0 +1,13 @@
+# Changelog
+
+## 0.1.0
+
+First version.
+
+- `buildq COMMAND`: all builds of one user share one pool of threads through the
+  job server protocol of cargo and make. A queue with `--first` and `--key`.
+- A limit for one build, and a brake when the disk or the memory cannot follow.
+- A systemd scope for each build, with a processor weight and a memory limit.
+- `buildq --status` and the live view `buildq top` (feature `tui`).
+- `buildq set` and the settings in the view. Running builds take new values,
+  also a new size of the pool. A pause for new builds.

@@ -1,0 +1,318 @@
+# buildq
+
+Run several builds on one Linux machine without letting them fight for the
+processor, the memory and the disk.
+
+    buildq cargo test
+
+When you start two or three builds at the same time, each one thinks that it is
+alone and starts as many compilers as the machine has processors. The machine is
+then overloaded, slow, and sometimes out of memory. If you give each build a
+fixed, smaller limit, the machine is half idle when only one build runs.
+
+With buildq, all builds share one pool of threads. A build that is alone can use
+the whole pool. When a second one comes, the first one gives threads back as its
+compilers end. A build that has nothing to do leaves its threads to the others.
+When the disk or the memory cannot follow, all builds slow down.
+
+There is no server to install or to start. You only put `buildq` before the
+command. This is `buildq top`, the live view:
+
+    ┌──────────────────────────────────────────────────────────────────────────────┐
+    │buildq   threads 9/16   runs 2/2   waiting 1   load 9.12 8.40 6.03            │
+    │memory free 23.9 GiB   disk free 383.4 GiB   disk pressure some 0.0% full 0.0%│
+    │brake off (on at 20%, off below 5%)   memory pressure 0.0%                    │
+    └──────────────────────────────────────────────────────────────────────────────┘
+    ┌ Threads, 3m 10s ─────────────────────┐┌ Disk pressure full, max 0.0% ────────┐
+    │                                      ││                                      │
+    │                                     ▅││                                      │
+    │                                     █││                                      │
+    └──────────────────────────────────────┘└──────────────────────────────────────┘
+    ┌ Running (2) ─────────────────────────────────────────────────────────────────┐
+    │build                  age      threads compiling linking         command     │
+    │webshop                6s       5/6     5         1               cargo test  │
+    │parser                 6s       4/6     4         -               cargo build │
+    └──────────────────────────────────────────────────────────────────────────────┘
+    ┌ Waiting (1) ─────────────────────────────────────────────────────────────────┐
+    │ 1. docs                         6s  first  cargo doc                         │
+    └──────────────────────────────────────────────────────────────────────────────┘
+    ┌ Finished ────────────────────────────────────────────────────────────────────┐
+    │19:05Z ok         0s                     docs                   cargo doc     │
+    └──────────────────────────────────────────────────────────────────────────────┘
+     q quit · s settings · p pause
+
+(The builds in this picture are stand-ins that only sleep.)
+
+## Install
+
+You need Linux and Rust 1.88 or later.
+
+    cargo install --locked --git https://github.com/NeoTech/buildq
+
+The live view needs the crate `ratatui`. Without it, buildq needs only `libc`:
+
+    cargo install --locked --git https://github.com/NeoTech/buildq --no-default-features
+
+## Quick start
+
+Put `buildq` before each build, in every terminal:
+
+    buildq cargo build --release     wait for a place, then build
+    buildq --first cargo test        go before the other waiting builds
+    buildq --key web cargo test      never two builds with the key `web` at once
+    buildq -- ./build.sh --fast      `--` ends the options of buildq
+    buildq --status                  what runs, what waits, what is free
+    buildq top                       watch it live
+    buildq set threads 12            change a setting, also for running builds
+
+- If a build must wait, buildq says why, again each minute.
+- The exit code, the input, the output and signals such as Ctrl-C are those of
+  the command.
+- Errors of buildq itself give exit code 125. Code 126 means that the command
+  could not run, 127 that it was not found.
+- To run a program that is itself called `top` or `set`: `buildq -- top`.
+- `buildq` inside a script that already runs under buildq does nothing extra.
+  It uses the place that the script has. Options such as `--key` are then
+  ignored.
+- Do not give cargo a `-j` option. With a shared pool, cargo ignores it.
+
+`buildq --status` looks like this:
+
+    threads  9 of 16 in use, at most 6 for one build while others run or wait
+    memory   21.4 GiB available, a new build needs 3.1 GiB
+    pressure disk 1.2%, memory 0.0%; brake off (on at 20%, off below 5%)
+    running  2 of at most 4
+      pid 4242     0:02:10  threads 5  cargo test
+      pid 4310     0:00:31  threads 4  cargo build --release
+    waiting  1
+      pid 4377     0:00:12  first  cargo check
+
+## Several coding agents on one machine
+
+Coding agents that work side by side start builds without knowing of each other.
+That is the case for which buildq was made.
+
+- Tell each agent, in the file with its instructions: *"Start every build and
+  every test run with `buildq`, for example `buildq cargo test`. Do not use `-j`.
+  If it says that it waits, let it wait and do not start it again."*
+- Give each agent its own working copy. Two builds in one target folder only wait
+  for each other's lock and hold a place in the queue; `--key` with one name for
+  that folder avoids this.
+- An agent may have a time limit for its commands. Waiting counts for that limit
+  too, so make it long enough or let the build run in the background.
+- `buildq --status`, `buildq top --once` and `buildq set` print plain text and
+  need no terminal. Keep `--first` for a person or for the one urgent build.
+- `buildq set paused on` lets no new build start, and `buildq set paused off`
+  goes on.
+- All agents must run as the same user and see the same files. For agents in
+  containers, see "Limits".
+
+## The live view
+
+`buildq top` fills a terminal or a tmux pane and refreshes each second. It takes
+no thread and changes no running build.
+
+| Key | What it does |
+|---|---|
+| `q`, Ctrl-C | end the view; the builds go on |
+| `s` | open the settings |
+| `p` | pause: no new build starts, running ones go on; `p` again goes on. It asks before a pause. |
+
+In the settings, up and down choose a line. Left and right change the value, or
+you type it. Enter saves, Esc cancels. Each line shows the value now, the new
+one, and for which builds it counts. A value that a variable in the environment
+fixes cannot be changed there. The view asks again if you lower `threads` by more
+than half. No other key writes anything.
+
+- A build has the name of its `--key`, or else of its folder.
+- "compiling" and "linking" count the compilers and linkers that run now. With
+  sccache, the waiting sccache clients are counted, because the compilers run
+  under its server.
+- In a low pane, less important boxes disappear.
+- The charts begin when you start the view. One bar is the highest value in 5 s.
+- "disk free" is for the disk of the folder in which you started it.
+- The finished builds come from the run log. With `log = off` there are none.
+
+`buildq top --once` prints one picture as plain text, for scripts. The variable
+`COLUMNS` sets its width.
+
+You can add a box with the output of your own command:
+
+    top_command = "my-script --status"
+    top_filter = job
+
+It runs each 5 s and is stopped after 3 s. Escape sequences are removed.
+`top_filter` shows only the lines that begin with this text.
+
+## Settings
+
+Without any setting, buildq fits itself to the machine. Settings are in
+`~/.config/buildq/config`. A variable in the environment wins over the file.
+
+    # ~/.config/buildq/config
+    threads = 16
+    min_free_memory = 4G
+
+`buildq set` shows the values and where they come from. `buildq set NAME VALUE`
+and the live view change those that are marked "set" below. They check the value,
+keep your comments, and keep the last version as `config.bak`. Edit the file for
+the others.
+
+| Name in the file | Variable | Default | Meaning | Counts for |
+|---|---|---|---|---|
+| `threads` | `BUILDQ_THREADS` | number of processors | size of the pool for all builds together | set, running builds |
+| `max_threads_per_run` | `BUILDQ_MAX_THREADS_PER_RUN` | a third of `threads`, at least 2 | most threads for one build while others run or wait | set, running builds |
+| `disk_pressure_high`, `disk_pressure_low` | `BUILDQ_DISK_PRESSURE_HIGH`, `..._LOW` | `20%`, `5%` | the brake goes on at the high value and off below the low one; high = `off` for no brake | set, running builds |
+| `memory_pressure_high`, `memory_pressure_low` | `BUILDQ_MEMORY_PRESSURE_HIGH`, `..._LOW` | `20%`, `5%` | the same for the memory | set, running builds |
+| `pressure_high`, `pressure_low` | `BUILDQ_PRESSURE_HIGH`, `..._LOW` | | one value for both; the exact names above win | set, running builds |
+| `max_runs` | `BUILDQ_MAX_RUNS` | a quarter of `threads`, from 2 to 8 | most builds at once; never more than `threads` | set, builds that start later |
+| `min_free_memory` | `BUILDQ_MIN_FREE_MEMORY` | `10%` | a new build starts only with this much free memory | set, builds that start later |
+| `paused` | `BUILDQ_PAUSED` | `off` | with `on`, no new build starts | set, waiting builds |
+| `scope` | `BUILDQ_SCOPE` | `on` | put each build in its own systemd scope, for the next four settings | builds that start later |
+| `cpu_weight` | `BUILDQ_CPU_WEIGHT` | `50` | share of the processor when it is full; normal programs have 100 | builds that start later |
+| `memory_high` | `BUILDQ_MEMORY_HIGH` | `60%` | above this, one build is slowed down | builds that start later |
+| `memory_max` | `BUILDQ_MEMORY_MAX` | `70%` | one build never has more than this; the rest goes to swap, and when that is full too, Linux ends the build | builds that start later |
+| `swap_max` | `BUILDQ_SWAP_MAX` | `off` | most swap for one build; with `0`, a build that needs more than `memory_max` is ended at once | builds that start later |
+| `makeflags` | `BUILDQ_MAKEFLAGS` | `off` | offer the pool to make and ninja too | builds that start later |
+| `log` | `BUILDQ_LOG` | `~/.local/state/buildq/runs.log` | the run log, or `off` | a new buildq |
+| `top_command` | `BUILDQ_TOP_COMMAND` | `off` | a shell command whose output `buildq top` shows | a new view |
+| `top_filter` | `BUILDQ_TOP_FILTER` | empty | show only its lines that begin with this | a new view |
+| `dir` | `BUILDQ_DIR` | `/run/user/<your id>/buildq` | the shared state; no spaces in the name | a new buildq |
+
+Sizes are written as `8G`, `512M`, `20%` (of the memory of the machine) or
+`off` (no limit). `BUILDQ_CONFIG` names a different config file.
+
+- **A new value reaches running builds in about 3 s.** With a lower limit, no
+  compile step is ended. Threads come back as steps end.
+- **A mistake in the file** does not stop a running build. It keeps its old
+  values, and `--status` and the view say what is wrong. A new build stops with
+  the message.
+- An unknown name gives a note and nothing else.
+- Put `threads`, `max_threads_per_run`, `max_runs` and `dir` in the file, not in
+  the environment of one terminal. All builds must agree about them.
+
+The run log has one line for each build that ran: end time, wait time and run
+time in seconds, exit code, key, folder, command. It contains your full command
+lines, and only you can read it.
+
+## Which programs share the pool
+
+| Program | Shares the pool? |
+|---|---|
+| cargo, rustc | Yes. |
+| GNU make 4.4 or later, ninja 1.13 or later, started directly | Only with `makeflags = on`. Older versions of make can stop with an error then, so it is off by default. |
+| Test programs | No. They run with their own threads. The processor weight and the memory limit keep them fair. |
+| All other programs | No, but they wait in the queue, and the weight and the memory limit count for them too. |
+
+## When the disk or the memory is the problem
+
+Many large programs that link at the same time can stop a machine while the
+processors are almost idle. More threads make that worse. Linux measures this
+"pressure": the share of time in which all work stood still because it waited
+for the disk or for memory. buildq looks at it four times each second:
+
+- **Quiet machine** (both below their low value): a build that is alone may use
+  the whole pool. It goes above `max_threads_per_run` slowly, one thread each
+  0.2 s.
+- **Some pressure**: no build goes above `max_threads_per_run`, and every build
+  grows slowly.
+- **Brake on** (one of them reached its high value, until it is below its low
+  value again): no build gets new threads. Steps that run go on. Each build keeps
+  one thread, so nothing stops. For a minute after that, builds are still careful
+  as under "some pressure".
+
+If your kernel does not measure pressure, `buildq --status` says so. Then there
+is no brake, and `max_threads_per_run` also holds for a build that is alone. The
+same is true when both high values are `off`.
+
+## With sccache
+
+It works together. There are two things to know.
+
+1. **Start the sccache server before the first build**, outside buildq, for
+   example when you log in: `sccache --start-server`. If a build has to start
+   the server, the server lives on inside the limits of that one build.
+2. **The server has its own thread limit**: the number of processors that it
+   sees when it starts. It does not know the pool. The pool still limits how
+   many compilers run at once, but each compiler can use extra threads up to the
+   limit of the server. If you leave `threads` at its default, both limits are
+   the same, and there is nothing to do. If you set `threads` lower, start the
+   server with the same number. This example is for 8 threads:
+
+       taskset -c 0-7 sccache --start-server
+       taskset -apc 0-$(($(nproc --all) - 1)) <pid of the server>
+
+   The first line makes the server count 8 processors. The second line lets it
+   use all of them again; the count stays. If you change `threads` later, the
+   server keeps its number.
+
+The server compiles outside the scope of the build. So the processor weight and
+the memory limit of a build do not count for compilers that sccache runs.
+
+## Limits
+
+- **Linux only.** On other systems the program says so and stops.
+- **It never ends a step that runs, also not a link.** A build that is alone on a
+  quiet machine can start as many links at once as the pool has threads, and the
+  brake can only hold back what comes after them. If that is too much for your
+  disk or memory, set `threads` lower.
+- One pool for each user, not for the whole machine.
+- The weight and the memory limit need systemd with a user session. Without it,
+  buildq prints one line and runs the build without them.
+- **Containers.** A command in a container cannot see the pool, because the pool
+  is a file of the machine. Normally the container does not get the variable
+  `CARGO_MAKEFLAGS` either, and cargo uses its normal number of jobs. If you
+  pass the variable but not the file, cargo prints a warning and does the same.
+  So give such builds a fixed limit (`cargo build -j 4`). The container is also
+  not in the scope of the build; use the limits of your container program.
+- The memory check is made only at the start of a build. It cannot know how much
+  memory the build will need later.
+- A build that you stop with Ctrl-Z keeps its threads until you continue it.
+- Programs that start their own session, such as servers, are not stopped
+  when you interrupt a build.
+
+**Not tested:** real containers, ninja, make older than 4.4, a kernel without
+inotify, systemd that may not set the limits, the brake with a real overloaded
+disk (the tests give it invented numbers; a real memory load was tried), and
+the death of both buildq processes in the same moment. The automatic tests use
+pools of at most 4 threads.
+
+## How it works, in short
+
+1. The pool is a file with one lock for each thread.
+2. Each build has a small pipe that cargo and rustc already understand, the "job
+   server" of GNU make: take a byte before a step, put it back after.
+3. buildq puts a byte into the pipe only after it has locked a thread for it.
+4. The locks are file locks, so Linux frees them when a build dies, even with
+   `kill -9`.
+5. Each build always has one thread, so it can always go on.
+6. When another build wants more, builds above their fair share take bytes back
+   as their steps end.
+7. The queue is a table in the same file: `--first` before the others, then by
+   arrival.
+8. A build runs in its own systemd scope with a processor weight and a memory
+   limit.
+9. Running builds look at the config file once each second.
+10. There is no server. Each buildq does its part and ends with its command.
+
+[DESIGN.md](DESIGN.md) has the details and the reasons. Two numbers from there,
+measured on one machine with 24 processors: the brake was on 0.8 s after a real
+memory load began, and with two release builds in a pool of 2 threads, the median
+of the busy compiler threads was 2.
+
+There is no table here that says how much faster your builds will be. That
+depends on the builds. `bench/compare.sh` measures it: it runs your commands with
+fixed limits and then with buildq, and shows the total time, how idle the
+processor was, how much of the time all work stood still for the disk, and the
+lowest free memory.
+
+    printf '%s\n' 'cd ~/one && cargo build' 'cd ~/two && cargo build' > commands
+    bench/compare.sh -r 2 -p 'rm -rf ~/one/target ~/two/target' commands
+
+Turn sccache off for this, or empty its cache in the `-p` command. If not, the
+second measurement only reads the cache.
+
+## License
+
+Copyright 2026 NeoTech. Licensed under the [Apache License 2.0](LICENSE).
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to help.

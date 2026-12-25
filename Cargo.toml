@@ -1,0 +1,34 @@
+[package]
+name = "buildq"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Run several builds on one Linux machine without letting them fight for processor and memory"
+license = "Apache-2.0"
+repository = "https://github.com/NeoTech/buildq"
+readme = "README.md"
+keywords = ["build", "jobserver", "queue", "cargo", "tui"]
+categories = ["command-line-utilities", "development-tools::build-utils"]
+
+[dependencies]
+libc = "0.2.169"
+ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm"] }
+
+[features]
+default = ["tui"]
+# The live view, `buildq top`. Without it, libc is the only dependency.
+tui = ["dep:ratatui"]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

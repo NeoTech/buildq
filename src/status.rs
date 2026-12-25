@@ -1,0 +1,91 @@
+//! `buildq --status`.
+
+use std::fmt::Write;
+
+use crate::brake::{Limits, Reading};
+use crate::config::Config;
+use crate::run::gib;
+use crate::snapshot::{self, Build};
+
+pub fn text(cfg: &Config, error: Option<&str>) -> String {
+    let now = snapshot::take(cfg);
+    let lines = |running: bool| {
+        let mut out = String::new();
+        let these: Vec<&Build> = now.builds.iter().filter(|b| b.running == running).collect();
+        for b in &these {
+            let _ = write!(out, "  pid {:<8} {}", b.pid, clock(b.age));
+            if running {
+                let _ = write!(out, "  threads {}", b.threads);
+            }
+            if b.first {
+                out += "  first";
+            }
+            if !b.key.is_empty() {
+                let _ = write!(out, "  key {}", b.key);
+            }
+            if b.faulty {
+                out += "  keeps old settings";
+            }
+            if b.stopped {
+                out += "  stopped";
+            }
+            let _ = writeln!(out, "  {}", b.command);
+        }
+        (these.len(), out)
+    };
+    let ((runs, run_lines), (waits, wait_lines)) = (lines(true), lines(false));
+    let on = if now.builds.iter().any(|b| b.braked) { "ON, no new threads" } else { "off" };
+    let pressure = match (cfg.pressure, now.pressure) {
+        (_, [None, None]) => "not measured by this kernel, so there is no brake".into(),
+        ([None, None], [io, memory]) => {
+            format!("disk {}, memory {}; brake switched off", percent(io), percent(memory))
+        }
+        ([disk, mem], [io, memory]) => {
+            format!("disk {}, memory {}; brake {on} ({})", percent(io), percent(memory), marks([disk, mem]))
+        }
+    };
+    let mut notes = String::new();
+    if cfg.paused {
+        notes += "PAUSED   no new build starts\n";
+    }
+    if let Some(e) = error {
+        let _ = writeln!(notes, "MISTAKE  in the config file: {e}; running builds keep their old values");
+    }
+    for n in &cfg.notes {
+        let _ = writeln!(notes, "note     {n}");
+    }
+    let other = now.builds.iter().filter(|b| b.running && b.pool != 0 && b.pool != cfg.threads).count();
+    if other > 0 {
+        let _ = writeln!(
+            notes,
+            "note     {other} running builds use another pool size (not yet noticed, or fixed by a variable)"
+        );
+    }
+    let free = now.free.map_or("unknown".into(), gib);
+    format!(
+        "{notes}threads  {} of {} in use, at most {} for one build while others run or wait\n\
+         memory   {free} available, a new build needs {}\npressure {pressure}\n\
+         running  {runs} of at most {}\n{run_lines}waiting  {waits}\n{wait_lines}",
+        now.threads,
+        cfg.threads,
+        cfg.per_run,
+        gib(cfg.min_free),
+        cfg.max_runs,
+    )
+}
+
+pub fn marks([disk, memory]: [Option<Limits>; 2]) -> String {
+    let show = |l: Option<Limits>| l.map_or("off".into(), |l| format!("on at {}%, off below {}%", l.high, l.low));
+    if disk == memory {
+        return show(disk);
+    }
+    format!("disk {}; memory {}", show(disk), show(memory))
+}
+
+pub fn percent(r: Option<Reading>) -> String {
+    r.map_or("unknown".into(), |r| format!("{:.1}%", r.avg10))
+}
+
+pub fn clock(secs: u64) -> String {
+    format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
