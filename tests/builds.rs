@@ -226,7 +226,7 @@ fn two_three_and_four_builds_stay_inside_the_pool() {
         let lab = Lab::new(&format!("limit-{n}"));
         let mut builds: Vec<_> = (0..n).map(|i| lab.steps(&format!("b{i}"), 15, 1)).collect();
         builds.iter_mut().for_each(ok);
-        assert_eq!(lab.read("log").matches('+').count(), 15 * n);
+        assert_eq!(lab.read("log").matches('+').count(), 15 * n, "{}", lab.read("log"));
         let peak = lab.peak(None);
         assert!((2..=4).contains(&peak), "{peak} steps at once, {n} builds");
     }

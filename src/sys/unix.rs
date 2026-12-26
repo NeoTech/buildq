@@ -243,6 +243,9 @@ pub(super) fn pipe() -> io::Result<(File, File)> {
 /// it before a step and write it back after.
 pub struct JobServer {
     pipe: File,
+    /// Only to count the unread bytes: macOS answers for the wrong end when a
+    /// descriptor can also write.
+    look: File,
     path: PathBuf,
     catcher: Option<Catcher>,
 }
@@ -258,7 +261,8 @@ impl JobServer {
         let c = c_path(&path)?;
         check(unsafe { libc::mkfifo(c.as_ptr(), 0o600) })?;
         let pipe = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&path)?;
-        Ok(JobServer { pipe, path, catcher: None })
+        let look = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path)?;
+        Ok(JobServer { pipe, look, path, catcher: None })
     }
 
     /// For the watch on Linux.
@@ -280,7 +284,7 @@ impl JobServer {
 
     /// Threads that are offered but not taken.
     pub fn unread(&self) -> usize {
-        unread(&self.pipe)
+        unread(&self.look)
     }
 
     /// Offer one more thread.
