@@ -546,6 +546,21 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_blocks_a_signal_does_not_block_it_for_the_others() {
+        let blocked = || mask_change(libc::SIG_BLOCK, &[]) >> libc::SIGUSR2 & 1 == 1;
+        let (tell, hear) = std::sync::mpsc::channel::<()>();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            mask_change(libc::SIG_BLOCK, &[libc::SIGUSR2]);
+            ready.send(blocked()).unwrap();
+            let _ = hear.recv();
+        });
+        assert!(wait.recv().unwrap() && !blocked());
+        drop(tell);
+        t.join().unwrap();
+    }
+
+    #[test]
     fn the_family_knows_a_process_that_lost_its_parent() {
         let family = Family::new();
         let mut c = Command::new("sh").args(["-c", "(sleep 600 & sleep 0.2) & sleep 600"]).spawn().unwrap();

@@ -387,6 +387,7 @@ fn asks_to_stop(sig: i32) -> bool {
     matches!(sig, libc::SIGINT | libc::SIGTERM | libc::SIGHUP | libc::SIGQUIT)
 }
 
+/// For this thread only: sigprocmask on macOS changes the mask of all threads.
 /// Returns the mask from before, one bit for each signal.
 pub(super) fn mask_change(how: libc::c_int, sigs: &[i32]) -> u64 {
     unsafe {
@@ -396,7 +397,7 @@ pub(super) fn mask_change(how: libc::c_int, sigs: &[i32]) -> u64 {
         for s in sigs {
             libc::sigaddset(&mut set, *s);
         }
-        libc::sigprocmask(how, &set, &mut old);
+        libc::pthread_sigmask(how, &set, &mut old);
         (1..SIGNALS).fold(0, |bits, s| bits | (u64::from(libc::sigismember(&old, s) == 1) << s))
     }
 }
