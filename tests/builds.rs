@@ -606,6 +606,30 @@ fn ctrl_c_on_a_terminal() {
     assert_eq!(end_of(&mut k.0).code(), Some(3));
 }
 
+/// Also while buildq forks, waits in line or starts the command.
+#[test]
+fn a_signal_is_never_lost() {
+    let lab = Lab::new("any-moment");
+    let mut lost = Vec::new();
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        for n in 0..60u64 {
+            let mut c = lab.cmd(&["sleep", "600"]).stderr(Stdio::null()).spawn().unwrap();
+            std::thread::sleep(Duration::from_micros(n * 700));
+            signal(c.id(), sig);
+            let begin = Instant::now();
+            while c.try_wait().unwrap().is_none() {
+                if begin.elapsed() > Duration::from_secs(5) {
+                    lost.push((sig, n));
+                    signal(c.id(), libc::SIGKILL);
+                    c.wait().unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    assert_eq!(lost, [], "signal and round");
+}
+
 #[test]
 fn a_server_that_the_command_starts_holds_no_lock() {
     let lab = Lab::new("server");
