@@ -110,10 +110,16 @@ pub const MEASURES_DISK: bool = false;
 /// The job server has a name of its own, so the state folder may have a space.
 pub const STATE_PATH_TRAVELS: bool = false;
 
+/// See `no_effect`.
+pub fn disk_temperature() -> Option<f64> {
+    None
+}
+
 /// Why a setting does nothing on this system.
 pub fn no_effect(setting: &str) -> Option<&'static str> {
     match setting {
         "disk_pressure_high" | "disk_pressure_low" => Some("buildq cannot measure disk pressure on Windows"),
+        "disk_temp_high" | "disk_temp_low" => Some("buildq cannot read the temperature of a disk on Windows"),
         "memory_pressure_high" | "memory_pressure_low" | "pressure_high" | "pressure_low" => {
             Some("Windows tells memory pressure in levels, so only `off` counts")
         }

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::brake::{self, Pressure};
+use crate::brake::{self, Limits, Pressure, Thermometer};
 use crate::config::Config;
 use crate::run::available_memory;
 use crate::state::{Phase, Shared};
@@ -18,6 +18,8 @@ pub struct Build {
     pub first: bool,
     pub stopped: bool,
     pub braked: bool,
+    /// Braked because a drive is too hot.
+    pub hot: bool,
     /// Size of the pool as the build knows it; 0 if it does not say.
     pub pool: usize,
     /// It keeps old values, because the config file has a mistake.
@@ -39,9 +41,20 @@ pub struct Snapshot {
     pub free: Option<u64>,
     /// Disk and memory.
     pub pressure: [Option<Pressure>; 2],
+    /// Of the hottest drive, in degrees Celsius.
+    pub temperature: Option<f64>,
 }
 
-pub fn take(cfg: &Config) -> Snapshot {
+impl Snapshot {
+    /// Is the brake for a hot drive on? Also when no build runs that could say so.
+    pub fn too_hot(&self, limits: Option<Limits>) -> bool {
+        limits.is_some_and(|l| {
+            self.temperature.is_some_and(|t| t >= l.high) || self.builds.iter().any(|b| b.running && b.hot)
+        })
+    }
+}
+
+pub fn take(cfg: &Config, meter: &mut Thermometer) -> Snapshot {
     let shared = Shared::look(&cfg.dir);
     let mut all = shared.as_ref().map(|s| s.others(None)).unwrap_or_default();
     all.sort_by_key(|(_, r)| (r.phase == Phase::Waiting, r.phase == Phase::Waiting && !r.first, r.seq));
@@ -61,6 +74,7 @@ pub fn take(cfg: &Config) -> Snapshot {
             first: r.first,
             stopped: sys::is_stopped(r.pid),
             braked: r.braked,
+            hot: r.hot,
             pool: usize::from(r.threads),
             faulty: r.faulty,
             threads: usize::from(r.held) - spare,
@@ -76,6 +90,7 @@ pub fn take(cfg: &Config) -> Snapshot {
         threads: taken.saturating_sub(unused),
         free: available_memory(cfg),
         pressure: brake::read(cfg.pressure_dir.as_deref()),
+        temperature: meter.read(cfg.sensor_dir.as_deref(), now),
     }
 }
 

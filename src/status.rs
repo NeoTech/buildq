@@ -2,14 +2,14 @@
 
 use std::fmt::Write;
 
-use crate::brake::{Level, Limits, Pressure};
+use crate::brake::{celsius, Level, Limits, Pressure, Thermometer};
 use crate::config::Config;
 use crate::run::gib;
 use crate::snapshot::{self, Build};
 use crate::sys;
 
 pub fn text(cfg: &Config, error: Option<&str>) -> String {
-    let now = snapshot::take(cfg);
+    let now = snapshot::take(cfg, &mut Thermometer::default());
     let lines = |running: bool| {
         let mut out = String::new();
         let these: Vec<&Build> = now.builds.iter().filter(|b| b.running == running).collect();
@@ -48,6 +48,15 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
             format!("disk {disk}, memory {}; brake {brake}", percent(memory))
         }
     };
+    let heat = match (now.temperature, cfg.disk_temp) {
+        (None, _) if sys::no_effect("disk_temp_high").is_some() => "not measured on this system".into(),
+        (None, _) => "no sensor of a drive found, so there is no brake for it".into(),
+        (Some(t), None) => format!("disk {}, brake switched off", celsius(t)),
+        (Some(t), limits) => {
+            let on = if now.too_hot(limits) { "ON, no new threads and no second build" } else { "off" };
+            format!("disk {}, brake {on} ({})", celsius(t), heat_marks(limits))
+        }
+    };
     let mut notes = String::new();
     if cfg.paused {
         notes += "PAUSED   no new build starts\n";
@@ -68,7 +77,7 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
     let free = now.free.map_or("unknown".into(), gib);
     format!(
         "{notes}threads  {} of {} in use, at most {} for one build while others run or wait\n\
-         memory   {free} available, a new build needs {}\npressure {pressure}\n\
+         memory   {free} available, a new build needs {}\npressure {pressure}\nheat     {heat}\n\
          running  {runs} of at most {}\n{run_lines}waiting  {waits}\n{wait_lines}",
         now.threads,
         cfg.threads,
@@ -88,6 +97,10 @@ pub fn marks([disk, memory]: [Option<Limits>; 2], now: Option<Pressure>) -> Stri
         return show(disk);
     }
     format!("disk {}; memory {}", show(disk), show(memory))
+}
+
+pub fn heat_marks(limits: Option<Limits>) -> String {
+    limits.map_or("off".into(), |l| format!("on at {} C, off below {} C", l.high, l.low))
 }
 
 pub fn percent(p: Option<Pressure>) -> String {

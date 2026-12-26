@@ -3,7 +3,7 @@
 
 use ratatui::crossterm::event::KeyCode;
 
-use crate::config::{environment, fixed_by, Config, Machine};
+use crate::config::{environment, fixed_by, Config, Machine, TEMPERATURES};
 use crate::settings::{value, Book, Failed, SETTINGS};
 
 #[derive(Clone)]
@@ -123,6 +123,12 @@ impl Panel {
             let (least, most) = match e.name {
                 "threads" => (1.0, self.processors as f64),
                 "max_threads_per_run" | "max_runs" => (1.0, threads),
+                "disk_temp_high" => {
+                    (partner("_high", "_low").unwrap_or(*TEMPERATURES.start()) + 1.0, *TEMPERATURES.end())
+                }
+                "disk_temp_low" => {
+                    (*TEMPERATURES.start(), partner("_low", "_high").unwrap_or(*TEMPERATURES.end()) - 1.0)
+                }
                 n if n.ends_with("_high") => (partner("_high", "_low").unwrap_or(1.0) + 1.0, 100.0),
                 _ => (1.0, partner("_low", "_high").unwrap_or(101.0) - 1.0),
             };
@@ -244,10 +250,20 @@ mod tests {
         assert_eq!(new(&p, 2), "6");
         keys(&mut p, &path, &[Down, Right, Right]);
         assert_eq!(new(&p, 3), "5");
-        keys(&mut p, &path, &[Down, Down, Down, Down, Down, Down, Right]);
-        assert_eq!((p.at, new(&p, 7)), (7, "2G".into()));
+        // disk_temp_high from 75, then low from 68
+        keys(&mut p, &path, &[Down, Down, Down, Right]);
+        assert_eq!((p.at, new(&p, 6)), (6, "76".into()));
+        keys(&mut p, &path, &[Left; 20]);
+        assert_eq!(new(&p, 6), "69");
+        keys(&mut p, &path, &[Right; 60]);
+        assert_eq!(new(&p, 6), "110");
+        keys(&mut p, &path, &[Down]);
+        keys(&mut p, &path, &[Left; 60]);
+        assert_eq!(new(&p, 7), "20");
+        keys(&mut p, &path, &[Down, Down, Down, Down, Right]);
+        assert_eq!((p.at, new(&p, 9)), (9, "2G".into()));
         keys(&mut p, &path, &[Left, Left]);
-        assert_eq!(new(&p, 7), "off");
+        assert_eq!(new(&p, 9), "off");
         assert_eq!(keys(&mut p, &path, &[Esc]), After::Close);
         assert!(std::fs::read_to_string(&path).unwrap().contains("threads = 2\n"), "Esc writes nothing");
     }

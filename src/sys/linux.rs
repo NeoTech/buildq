@@ -44,6 +44,11 @@ pub fn available_memory() -> Option<u64> {
     meminfo(Path::new("/proc/meminfo"), "MemAvailable:")
 }
 
+/// Of the hottest drive, in degrees Celsius.
+pub fn disk_temperature() -> Option<f64> {
+    brake::read_sensors(Path::new("/sys/class/hwmon"))
+}
+
 /// Disk and memory.
 pub fn pressure() -> [Option<Pressure>; 2] {
     brake::read_files(Path::new("/proc/pressure"))

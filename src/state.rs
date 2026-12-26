@@ -37,6 +37,8 @@ pub struct Record {
     pub hungry: bool,
     /// Gets no new threads, because the pressure is too high.
     pub braked: bool,
+    /// The same, because a drive is too hot.
+    pub hot: bool,
     /// Threads of the pool that this build has now.
     pub held: u16,
     pub pid: i32,
@@ -60,8 +62,9 @@ impl Record {
             Phase::Waiting => 1,
             Phase::Running => 2,
         };
-        let head =
-            [phase, u8::from(self.first) | u8::from(self.faulty) << 1, u8::from(self.hungry), u8::from(self.braked)];
+        let two = |a: bool, b: bool| u8::from(a) | u8::from(b) << 1;
+        // Version 0.1.0 knows only one brake, and takes any value but 0 for it.
+        let head = [phase, two(self.first, self.faulty), u8::from(self.hungry), two(self.braked, self.hot)];
         let bytes = head
             .into_iter()
             .chain(self.held.to_le_bytes())
@@ -88,7 +91,8 @@ impl Record {
             faulty: byte(1) & 2 != 0,
             threads: long(6) as u16,
             hungry: byte(2) != 0,
-            braked: byte(3) != 0,
+            braked: byte(3) & 1 != 0,
+            hot: byte(3) & 2 != 0,
             held: long(4) as u16,
             pid: long(8) as i32,
             seq: long(16),
@@ -335,6 +339,7 @@ mod tests {
             first: true,
             hungry: true,
             braked: true,
+            hot: true,
             held: 513,
             threads: 700,
             faulty: true,
@@ -344,6 +349,10 @@ mod tests {
             key: key_hash("a"),
         };
         assert_eq!(Record::decode(&r.encode()), r);
+        for (braked, hot, byte) in [(false, false, 0), (true, false, 1), (false, true, 2)] {
+            let r = Record { braked, hot, ..r };
+            assert_eq!((r.encode()[3], Record::decode(&r.encode())), (byte, r));
+        }
     }
 
     /// Each `Shared` has the file open for itself, as each process has.

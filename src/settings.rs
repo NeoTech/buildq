@@ -78,13 +78,15 @@ pub struct Setting {
 const NOW: &str = "running builds, in about 3 s";
 const NEXT: &str = "builds that start later";
 
-pub const SETTINGS: [Setting; 8] = [
+pub const SETTINGS: [Setting; 10] = [
     Setting { name: "threads", when: NOW, step: 1 },
     Setting { name: "max_threads_per_run", when: NOW, step: 1 },
     Setting { name: "disk_pressure_high", when: NOW, step: 5 },
     Setting { name: "disk_pressure_low", when: NOW, step: 1 },
     Setting { name: "memory_pressure_high", when: NOW, step: 5 },
     Setting { name: "memory_pressure_low", when: NOW, step: 1 },
+    Setting { name: "disk_temp_high", when: NOW, step: 1 },
+    Setting { name: "disk_temp_low", when: NOW, step: 1 },
     Setting { name: "max_runs", when: NEXT, step: 1 },
     Setting { name: "min_free_memory", when: NEXT, step: 1 },
 ];
@@ -100,6 +102,8 @@ pub fn value(cfg: &Config, name: &str) -> String {
         "disk_pressure_low" => mark(disk.map(|l| l.low)),
         "memory_pressure_high" => mark(memory.map(|l| l.high)),
         "memory_pressure_low" => mark(memory.map(|l| l.low)),
+        "disk_temp_high" => mark(cfg.disk_temp.map(|l| l.high)),
+        "disk_temp_low" => mark(cfg.disk_temp.map(|l| l.low)),
         "max_runs" => cfg.max_runs.to_string(),
         "min_free_memory" => match cfg.min_free {
             0 => "off".into(),
@@ -363,6 +367,8 @@ mod tests {
             "",
             "threads = 16\nmax_threads_per_run = 16\nmax_runs = 16",
             "disk_pressure_high = off",
+            "disk_temp_high = off",
+            "disk_temp_high = 60\ndisk_temp_low = 50",
             "disk_pressure_low = 1\ndisk_pressure_high = 100",
             "min_free_memory = 10%",
             "unknown = 1",
@@ -380,6 +386,8 @@ mod tests {
             ("memory_pressure_low = 30", "memory_pressure_low"),
             ("memory_pressure_low = 0", "from 1"),
             ("disk_pressure_high = 101", "percentage"),
+            ("disk_temp_high = 68", "disk_temp_low"),
+            ("disk_temp_high = 200", "temperature"),
             ("min_free_memory = 65G", "min_free_memory"),
             ("paused = maybe", "on"),
         ] {

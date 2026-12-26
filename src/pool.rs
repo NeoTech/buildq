@@ -7,7 +7,7 @@
 
 use std::io;
 
-use crate::brake::{self, Brake};
+use crate::brake::{self, Brake, Heat};
 use crate::config::Config;
 use crate::state::{Phase, Record, Shared};
 use crate::sys::{self, JobServer, Wake, Watch};
@@ -87,6 +87,7 @@ pub struct Pool<'a> {
     slot: usize,
     cfg: Config,
     brake: Brake,
+    heat: Heat,
     record: Record,
     /// Locked threads. The first one is for the step that every build may run
     /// without reading a byte.
@@ -110,6 +111,7 @@ impl<'a> Pool<'a> {
             slot,
             cfg: cfg.clone(),
             brake: Brake::new(cfg.pressure, false, 0),
+            heat: Heat::new(cfg.disk_temp),
             record,
             tokens: Vec::new(),
             jobs,
@@ -154,10 +156,24 @@ impl<'a> Pool<'a> {
     /// New settings, or the news that the file has a mistake.
     pub fn configure(&mut self, cfg: &Config, faulty: bool) {
         self.brake.set_limits(cfg.pressure);
+        self.heat.set_limits(cfg.disk_temp);
         self.cfg = cfg.clone();
         self.record.faulty = faulty;
         self.record.threads = cfg.threads as u16;
         let _ = self.shared.write(self.slot, &self.record);
+    }
+
+    /// Look if a drive is too hot, but not more often than needed. Not while the
+    /// mutex is locked: the drive itself must answer.
+    pub fn look_at_heat(&mut self) {
+        let (shared, slot) = (self.shared, self.slot);
+        let others = || shared.others(Some(slot)).iter().any(|(_, r)| r.hot);
+        self.heat.update(self.cfg.sensor_dir.as_deref(), sys::now_ms(), others);
+    }
+
+    /// Why a drive is too hot, and until when. None: it is not.
+    pub fn too_hot(&self) -> Option<(String, String)> {
+        self.heat.why()
     }
 
     /// While in line: say if a thread is all that is missing. Then the running
@@ -186,6 +202,7 @@ impl<'a> Pool<'a> {
         self.brake = Brake::new(self.cfg.pressure, on, now);
         self.brake.update(now, first);
         self.record.braked = self.brake.on();
+        self.record.hot = self.heat.on();
         self.shared.write(self.slot, &self.record)?;
         Ok(true)
     }
@@ -221,6 +238,10 @@ impl<'a> Pool<'a> {
         if self.brake.active() {
             wait = wait.min(brake::SAMPLE_MS);
         }
+        self.look_at_heat();
+        if self.heat.active() {
+            wait = wait.min(brake::HEAT_MS);
+        }
         // The pool became smaller: move our locks below its new size. What finds
         // no place there is too much, and goes when its step has ended.
         while self.tokens.iter().any(|t| *t >= threads) && self.shared.move_token(threads, &mut self.tokens) {}
@@ -232,11 +253,17 @@ impl<'a> Pool<'a> {
             let now = sys::now_ms();
             let unread = self.jobs.unread();
             let held = self.tokens.len();
-            let growth_wait = self.brake.growth_wait(held, cap, now);
+            // While a drive is warm, a build does the same as under some pressure.
+            let warm = self.heat.careful();
+            let growth_wait = self.brake.growth_wait(held, if warm { 0 } else { cap }, now);
+            let allowed = match self.heat.on() {
+                true => 1,
+                false => self.brake.allowed(threads, cap, others.is_empty() && !warm),
+            };
             let view = View {
                 held,
                 surplus: self.tokens.iter().filter(|t| **t >= threads).count(),
-                allowed: self.brake.allowed(threads, cap, others.is_empty()),
+                allowed,
                 paced: growth_wait > 0,
                 unread,
                 share,
@@ -304,9 +331,10 @@ impl<'a> Pool<'a> {
                 wait = wait.min(growth_wait);
             }
             let held = self.tokens.len() as u16;
-            let braked = self.brake.on();
-            if (self.record.held, self.record.hungry, self.record.braked) != (held, hungry, braked) {
-                self.record.braked = braked;
+            let (braked, hot) = (self.brake.on(), self.heat.on());
+            let old = self.record;
+            if (old.held, old.hungry, old.braked, old.hot) != (held, hungry, braked, hot) {
+                (self.record.braked, self.record.hot) = (braked, hot);
                 self.record.held = held;
                 self.record.hungry = hungry;
                 let _ = self.shared.write(self.slot, &self.record);

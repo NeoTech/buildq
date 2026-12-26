@@ -92,6 +92,22 @@ clash with a user's own linker setting. So it is not done.
 Catching has a delay: readers that slept on the pipe before the brake went on
 are still served first. The number of threads never grows meanwhile.
 
+**A hot drive** has its own brake. An SSD without a heatsink can get so hot under many
+builds that it writes only a few megabytes in a second, and then all builds stand
+still. Pressure shows that late, when the drive is slow already. The temperature comes from /sys/class/hwmon, which every user
+can read (`nvme` and `drivetemp`), each 5 s. On at 75 C, off below 68 C. The brake
+does the same as the one for pressure, and one thing more: no new build starts beside
+another one. A drive cools slowly, and each new build would bring more to write. One
+build may always start, or a drive that never cools would stop all work.
+
+All drives count, not only the one under the build. To find that one is not simple: a
+folder can be on LVM, RAID or an encrypted volume over several drives, and the target
+folder, the sources and the compiler cache can each be somewhere else.
+
+The state file has a second bit for this brake, in the byte of the first one. Version
+0.1.0 takes any value but 0 as "braked", so old and new builds can share one pool. An
+old build does not look at the temperature itself.
+
 ## 3. sccache
 
 The sccache server starts the compilers. It has its own job server, with as many
