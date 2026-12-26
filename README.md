@@ -274,7 +274,7 @@ Everything above works the same, with these differences:
 
 - `top_command` runs with `cmd`, not with `sh`.
 - WSL is Linux: buildq there and buildq in Windows do not know each other.
-- The automatic tests run on @@WIN@@. Other versions are not tested. They do not
+- The automatic tests run on Windows Server 2025 (version 10.0.26100, x86-64). Other versions are not tested. They do not
   test the live view on Windows, only `buildq top --once`.
 
 ## With sccache
