@@ -27,7 +27,8 @@ const STEPS: &str = r#"#!/bin/bash
 name=$1 steps=$2 peak=$3
 exec 3<>"${CARGO_MAKEFLAGS##*fifo:}"
 next=0
-claim() { while ((next < steps)); do mkdir "$DIR/$name.$((next++))" 2>/dev/null && return 0; done; return 1; }
+# Two claims of one step at the same time: only one may win. With -C, bash opens a new file with O_EXCL.
+claim() { while ((next < steps)); do (set -C; : >"$DIR/$name.$((next))") 2>/dev/null; local r=$?; ((next++)); ((r == 0)) && return 0; done; return 1; }
 full() { awk -v n="$name" -v p="$peak" '$2 == n { c += ($1 == "+") ? 1 : -1; if (c >= p) f = 1 } END { exit !f }' "$DIR/log"; }
 step() {
     echo "+ $name $BASHPID" >>"$DIR/log"
