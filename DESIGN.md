@@ -294,8 +294,10 @@ that number was wrong in both ways in the CI: missing for some signals from `kil
 and there for some Ctrl-C. So buildq does not use it. TERM and the USR signals never
 come from the terminal and are passed on at once. INT, QUIT and HUP can, if buildq is
 in the foreground of a terminal. Then the front tells the keeper what it got. If both
-got the signal, it was the terminal. If only one of them has it after 1 s, it was
-`kill`, and the keeper passes it on.
+got the signal, it was the terminal, and the command has it already. If the front says
+nothing, the keeper asks it, and the front reads all its signals before it answers. So
+a slow machine cannot lead to a wrong result. If only one of the two has the signal, it
+was `kill`, and the keeper passes it on after 0.2 s.
 
 **Pressure.** macOS has no number for the time that is lost. It has a level for
 the memory: normal, warning or critical. The brake is on while it is critical. It

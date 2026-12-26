@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -549,7 +550,7 @@ const GRACE: Duration = Duration::from_secs(2);
 /// killed, the other one cleans up: no compiler runs on without its locks.
 pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result<Exit, String> {
     let signals = Signals::take().map_err(|e| format!("signals: {e}"))?;
-    let (life, hold) = pipe().map_err(|e| format!("pipe: {e}"))?;
+    let (life, hold) = UnixStream::pair().map_err(|e| format!("socket: {e}"))?;
     let family = Family::new();
     let keeper = match signals.fork() {
         Ok(Fork::Parent(pid)) => pid,
@@ -576,8 +577,13 @@ pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result
     };
     family.add(keeper);
     drop(life);
+    let mut keeper_talks = true;
     loop {
-        poll([signals.wake().0], 60_000);
+        let [_, asks] = poll([signals.wake().0, if keeper_talks { hold.as_raw_fd() } else { -1 }], 60_000);
+        let asks = asks && {
+            keeper_talks = matches!((&hold).read(&mut [0; 16]), Ok(n) if n > 0);
+            keeper_talks
+        };
         while let Some(s) = signals.next() {
             match s.from {
                 _ if s.number == libc::SIGCHLD => {}
@@ -585,6 +591,10 @@ pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result
                 Sender::Terminal => {}
                 Sender::Unknown => drop((&hold).write(&[s.number as u8])),
             }
+        }
+        if asks {
+            // Only now: all our signals are on their way before the answer.
+            let _ = (&hold).write(&[ASK]);
         }
         loop {
             match reap() {
@@ -609,7 +619,7 @@ pub struct Guard {
     signals: Signals,
     /// Says which signals of an unknown sender the front got, and closes when the
     /// front is gone.
-    front: File,
+    front: UnixStream,
     front_gone: bool,
     family: Family,
     command: i32,
@@ -622,10 +632,21 @@ pub struct Guard {
 /// Finds out if a signal of an unknown sender was from the terminal.
 ///
 /// The terminal sends it to the whole group: to the front, to us and to the
-/// command. kill() reaches only one of the two, and then we must pass it on. So
-/// wait a moment if the other one got it too.
+/// command. kill() reaches only one of the two, and then we must pass it on. The
+/// front tells us what it got. If it says nothing, we ask: it then looks at its
+/// signals first and answers after that. So it does not matter how slow it is.
 #[derive(Default)]
-struct Both(Vec<(i32, Reached, Instant)>);
+struct Both(Vec<Lone>);
+
+struct Lone {
+    number: i32,
+    reached: Reached,
+    at: Instant,
+    /// We asked the front about it.
+    asked: bool,
+    /// The front answered, and did not have it.
+    sure: bool,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Reached {
@@ -633,22 +654,36 @@ enum Reached {
     Keeper,
 }
 
-impl Both {
-    /// Long, because on a busy machine one of the two may sleep for a while.
-    const WAIT: Duration = Duration::from_secs(1);
+/// The question to the front, and the answer. No signal has this number.
+const ASK: u8 = 0;
 
-    fn add(&mut self, number: i32, reached: Reached, now: Instant) {
+impl Both {
+    /// The kernel needs a moment to give a signal to all processes of a group.
+    const WAIT: Duration = Duration::from_millis(200);
+
+    fn add(&mut self, number: i32, reached: Reached, at: Instant) {
         // The other one got it as well: the terminal, so the command has it.
-        match self.0.iter().position(|(n, r, _)| *n == number && *r != reached) {
+        match self.0.iter().position(|l| l.number == number && l.reached != reached) {
             Some(i) => drop(self.0.remove(i)),
-            None => self.0.push((number, reached, now)),
+            None => self.0.push(Lone { number, reached, at, asked: false, sure: false }),
         }
     }
 
-    /// One that only one of the two got.
+    /// Must we ask the front now?
+    fn ask(&mut self, now: Instant) -> bool {
+        let old = |l: &&mut Lone| l.reached == Reached::Keeper && !l.asked && now.duration_since(l.at) >= Self::WAIT;
+        self.0.iter_mut().filter(old).map(|l| l.asked = true).count() > 0
+    }
+
+    fn answered(&mut self) {
+        self.0.iter_mut().for_each(|l| l.sure |= l.asked);
+    }
+
+    /// One that only one of the two got. Look at our own signals before.
     fn alone(&mut self, now: Instant) -> Option<i32> {
-        let i = self.0.iter().position(|(_, _, t)| now.duration_since(*t) >= Self::WAIT)?;
-        Some(self.0.remove(i).0)
+        let lone = |l: &Lone| l.sure || l.reached == Reached::Front && now.duration_since(l.at) >= Self::WAIT;
+        let i = self.0.iter().position(lone)?;
+        Some(self.0.remove(i).number)
     }
 }
 
@@ -662,7 +697,10 @@ impl Guard {
             match self.front.read(&mut numbers) {
                 Ok(n) if n > 0 => {
                     let now = Instant::now();
-                    numbers.iter().take(n).for_each(|s| self.both.add(i32::from(*s), Reached::Front, now));
+                    numbers.iter().take(n).for_each(|s| match *s {
+                        ASK => self.both.answered(),
+                        s => self.both.add(i32::from(s), Reached::Front, now),
+                    });
                 }
                 _ => self.front_gone = true,
             }
@@ -675,8 +713,8 @@ impl Guard {
         if self.front_gone {
             return Some(Exit(How::Signal(libc::SIGKILL)));
         }
-        if let Some((number, ..)) = self.both.0.first() {
-            return Some(Exit(How::Signal(*number)));
+        if let Some(l) = self.both.0.first() {
+            return Some(Exit(How::Signal(l.number)));
         }
         let signals = std::iter::from_fn(|| self.signals.next());
         { signals }.find(|s| s.number != libc::SIGCHLD).map(|s| Exit(How::Signal(s.number)))
@@ -724,8 +762,12 @@ impl Guard {
                 kill(self.command, s.number);
             }
         }
-        self.told_to_stop |= self.both.0.iter().any(|(n, ..)| asks_to_stop(*n));
-        while let Some(number) = self.both.alone(Instant::now()) {
+        self.told_to_stop |= self.both.0.iter().any(|l| asks_to_stop(l.number));
+        let now = Instant::now();
+        if self.both.ask(now) {
+            let _ = (&self.front).write(&[ASK]);
+        }
+        while let Some(number) = self.both.alone(now) {
             kill(self.command, number);
         }
         while let Ok(Some((pid, exit))) = reap() {
@@ -822,23 +864,30 @@ mod tests {
     #[test]
     fn a_signal_for_both_is_from_the_terminal() {
         let begin = Instant::now();
-        let (soon, late) = (begin + Both::WAIT / 2, begin + Both::WAIT * 2);
+        let late = begin + Both::WAIT;
+        let int = libc::SIGINT;
         let mut b = Both::default();
+        // Both got it, in any order, and however late the other one is.
         for (one, other) in [(Reached::Front, Reached::Keeper), (Reached::Keeper, Reached::Front)] {
-            b.add(libc::SIGINT, one, begin);
-            assert_eq!(b.alone(soon), None);
-            b.add(libc::SIGINT, other, soon);
+            b.add(int, one, begin);
+            assert!(b.alone(begin).is_none() && !b.ask(begin));
+            b.ask(late);
+            b.add(int, other, late);
+            b.answered();
             assert_eq!(b.alone(late), None);
-            // Only one of the two: somebody used kill().
-            b.add(libc::SIGINT, one, begin);
-            b.add(libc::SIGHUP, other, begin);
-            assert_eq!((b.alone(late), b.alone(late), b.alone(late)), (Some(libc::SIGINT), Some(libc::SIGHUP), None));
         }
-        // Ctrl-C twice, seen in any order.
-        b.add(libc::SIGINT, Reached::Front, begin);
-        b.add(libc::SIGINT, Reached::Front, begin);
-        b.add(libc::SIGINT, Reached::Keeper, begin);
-        b.add(libc::SIGINT, Reached::Keeper, begin);
+        // Only we have it: that is sure when the front has answered.
+        b.add(int, Reached::Keeper, begin);
+        assert!(b.ask(late) && !b.ask(late));
+        assert_eq!(b.alone(late + Both::WAIT * 100), None);
+        b.answered();
+        assert_eq!((b.alone(late), b.alone(late)), (Some(int), None));
+        // Only the front has it.
+        b.add(int, Reached::Front, begin);
+        assert_eq!((b.alone(begin), b.alone(late), b.alone(late)), (None, Some(int), None));
+        // An answer says nothing about one that came after the question.
+        b.add(int, Reached::Keeper, late);
+        b.answered();
         assert_eq!(b.alone(late), None);
     }
 

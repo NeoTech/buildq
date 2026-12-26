@@ -664,7 +664,7 @@ fn ctrl_c_on_a_terminal() {
         until("the next one", || lab.read("ints").lines().count() >= n);
         std::thread::sleep(Duration::from_millis(100));
     }
-    // Longer than buildq waits to see who sent it.
+    // Longer than buildq needs to find out who sent it.
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(lab.read("ints").lines().count(), 12, "each Ctrl-C arrives once");
     assert!(k.0.try_wait().unwrap().is_none());
