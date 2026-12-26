@@ -250,6 +250,16 @@ fn set_mask(bits: u64) {
     mask_change(libc::SIG_SETMASK, &sigs);
 }
 
+/// Can this signal be from the terminal?
+///
+/// A signal without the number of a sender is not proof: macOS sometimes leaves
+/// the number out for kill() too, most of all while we start or fork. But the
+/// terminal sends only these three, and only to its foreground group.
+fn terminal_sends(number: i32) -> bool {
+    matches!(number, libc::SIGINT | libc::SIGQUIT | libc::SIGHUP)
+        && std::fs::File::open("/dev/tty").is_ok_and(|t| unsafe { libc::tcgetpgrp(t.as_raw_fd()) == libc::getpgrp() })
+}
+
 impl Signals {
     pub fn take() -> io::Result<Signals> {
         let _quiet = Quiet::now();
@@ -287,8 +297,9 @@ impl Signals {
     pub fn next(&self) -> Option<Signal> {
         let mut b = [0u8; 2];
         let n = unsafe { libc::read(self.read.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
-        let [number, from_process] = b;
-        (n == 2).then(|| Signal { number: i32::from(number), from_process: from_process != 0 })
+        let [number, has_sender] = b;
+        let number = i32::from(number);
+        (n == 2).then(|| Signal { number, from_process: has_sender != 0 || !terminal_sends(number) })
     }
 
     pub fn wake(&self) -> Wake {
