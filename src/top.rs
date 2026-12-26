@@ -1027,20 +1027,33 @@ mod tests {
     fn the_command_box_cleans_filters_and_stops_what_hangs() {
         let go = AtomicBool::new(false);
         let run = |c: &str, f: &str, ms| run_extra(c, f, Duration::from_millis(ms), &go);
-        let out = run("printf 'lane 1: \\033[31mred\\033[0m\\nother\\n\\033]0;x\\007lane 2\\n'", "lane", 30_000);
-        assert_eq!(out, ["lane 1: red", "lane 2"]);
+        // The same for sh and for cmd.
+        let (red, hang, limit, endless, sleep) = if cfg!(windows) {
+            let hang = vec!["echo a& ping -n 100 127.0.0.1 >nul", "echo a& start /b ping -n 100 127.0.0.1"];
+            let red = "echo lane 1: \x1b[31mred\x1b[0m& echo other& echo \x1b]0;x\x07lane 2";
+            (red, hang, 2, "for /l %i in (0,0,1) do @echo a", "ping -n 100 127.0.0.1 >nul")
+        } else {
+            let hang = vec![
+                "echo a; sleep 100",
+                "echo a; sleep 100 & exit 0",
+                "echo a; trap '' TERM; while :; do sleep 1; done",
+            ];
+            let red = "printf 'lane 1: \\033[31mred\\033[0m\\nother\\n\\033]0;x\\007lane 2\\n'";
+            (red, hang, 0, "yes a", "sleep 100")
+        };
+        assert_eq!(run(red, "lane", 30_000), ["lane 1: red", "lane 2"]);
         // The limit also holds when a process in the background keeps the output open.
-        for c in ["echo a; sleep 100", "echo a; sleep 100 & exit 0", "echo a; trap '' TERM; while :; do sleep 1; done"]
-        {
+        for c in hang {
             let begin = Instant::now();
-            assert_eq!(run(c, "a", 300), ["no end after 0 s, stopped", "a"]);
+            let late = format!("no end after {limit} s, stopped");
+            assert_eq!(run(c, "a", limit * 1000 + 300), [late, "a".into()], "{c}");
             assert!(begin.elapsed() < Duration::from_secs(20));
         }
         // Endless output ends too.
-        assert!(run("yes a", "", 30_000).len() < COMMAND_BYTES);
+        assert!(run(endless, "", 30_000).len() < COMMAND_BYTES);
         // Leaving the view does not wait for the limit.
         let begin = Instant::now();
-        let extra = Extra::start("sleep 100".into(), String::new());
+        let extra = Extra::start(sleep.into(), String::new());
         std::thread::sleep(Duration::from_millis(100));
         drop(extra);
         assert!(begin.elapsed() < COMMAND_LIMIT);

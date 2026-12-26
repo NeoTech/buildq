@@ -387,6 +387,18 @@ impl Catcher {
 pub(super) const FORWARD: [i32; 6] =
     [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2];
 
+/// Who sent a signal.
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)] // Linux always knows; macOS never says that it was the terminal.
+pub(super) enum Sender {
+    /// Somebody with kill(). It reached one process, so pass it on.
+    Process,
+    /// Ctrl-C and the like. The terminal gives it to the command by itself.
+    Terminal,
+    /// One of the two. See `Both`.
+    Unknown,
+}
+
 /// Signals of FORWARD that ask the build to stop.
 fn asks_to_stop(sig: i32) -> bool {
     matches!(sig, libc::SIGINT | libc::SIGTERM | libc::SIGHUP | libc::SIGQUIT)
@@ -552,6 +564,7 @@ pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result
                 bounds: None,
                 told_to_stop: false,
                 last: None,
+                both: Both::default(),
             };
             let exit = build(&mut guard).unwrap_or_else(|e| {
                 say(&e);
@@ -566,9 +579,11 @@ pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result
     loop {
         poll([signals.wake().0], 60_000);
         while let Some(s) = signals.next() {
-            // The terminal tells the whole group itself.
-            if s.number != libc::SIGCHLD && s.from_process {
-                kill(keeper, s.number);
+            match s.from {
+                _ if s.number == libc::SIGCHLD => {}
+                Sender::Process => kill(keeper, s.number),
+                Sender::Terminal => {}
+                Sender::Unknown => drop((&hold).write(&[s.number as u8])),
             }
         }
         loop {
@@ -592,7 +607,8 @@ pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result
 /// front, and the command.
 pub struct Guard {
     signals: Signals,
-    /// Closes when the front is gone.
+    /// Says which signals of an unknown sender the front got, and closes when the
+    /// front is gone.
     front: File,
     front_gone: bool,
     family: Family,
@@ -600,13 +616,57 @@ pub struct Guard {
     bounds: Option<Bounds>,
     told_to_stop: bool,
     last: Option<(i32, Instant)>,
+    both: Both,
+}
+
+/// Finds out if a signal of an unknown sender was from the terminal.
+///
+/// The terminal sends it to the whole group: to the front, to us and to the
+/// command. kill() reaches only one of the two, and then we must pass it on. So
+/// wait a moment if the other one got it too.
+#[derive(Default)]
+struct Both(Vec<(i32, Reached, Instant)>);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Reached {
+    Front,
+    Keeper,
+}
+
+impl Both {
+    /// Long, because on a busy machine one of the two may sleep for a while.
+    const WAIT: Duration = Duration::from_secs(1);
+
+    fn add(&mut self, number: i32, reached: Reached, now: Instant) {
+        // The other one got it as well: the terminal, so the command has it.
+        match self.0.iter().position(|(n, r, _)| *n == number && *r != reached) {
+            Some(i) => drop(self.0.remove(i)),
+            None => self.0.push((number, reached, now)),
+        }
+    }
+
+    /// One that only one of the two got.
+    fn alone(&mut self, now: Instant) -> Option<i32> {
+        let i = self.0.iter().position(|(_, _, t)| now.duration_since(*t) >= Self::WAIT)?;
+        Some(self.0.remove(i).0)
+    }
 }
 
 impl Guard {
     /// Wait until something happens, but not longer than this.
     pub fn wait(&mut self, [a, b]: [Wake; 2], ms: u64) {
-        let [_, gone, ..] = poll([self.signals.wake().0, self.front.as_raw_fd(), a.0, b.0], ms);
-        self.front_gone |= gone;
+        let ms = if self.both.0.is_empty() { ms } else { ms.min(50) };
+        let [_, news, ..] = poll([self.signals.wake().0, self.front.as_raw_fd(), a.0, b.0], ms);
+        if news && !self.front_gone {
+            let mut numbers = [0u8; 16];
+            match self.front.read(&mut numbers) {
+                Ok(n) if n > 0 => {
+                    let now = Instant::now();
+                    numbers.iter().take(n).for_each(|s| self.both.add(i32::from(*s), Reached::Front, now));
+                }
+                _ => self.front_gone = true,
+            }
+        }
     }
 
     /// While no command runs: how to end, if we should give up.
@@ -614,6 +674,9 @@ impl Guard {
         self.wait([Wake::NEVER; 2], 0);
         if self.front_gone {
             return Some(Exit(How::Signal(libc::SIGKILL)));
+        }
+        if let Some((number, ..)) = self.both.0.first() {
+            return Some(Exit(How::Signal(*number)));
         }
         let signals = std::iter::from_fn(|| self.signals.next());
         { signals }.find(|s| s.number != libc::SIGCHLD).map(|s| Exit(How::Signal(s.number)))
@@ -653,10 +716,17 @@ impl Guard {
             // `kill` to the whole group reaches us twice: directly and through
             // the front. Pass it on once.
             let again = self.last.is_some_and(|(n, t)| n == s.number && t.elapsed().as_millis() < 200);
-            if s.from_process && !again {
+            if s.from == Sender::Unknown {
+                self.both.add(s.number, Reached::Keeper, Instant::now());
+            }
+            if s.from == Sender::Process && !again {
                 self.last = Some((s.number, Instant::now()));
                 kill(self.command, s.number);
             }
+        }
+        self.told_to_stop |= self.both.0.iter().any(|(n, ..)| asks_to_stop(*n));
+        while let Some(number) = self.both.alone(Instant::now()) {
+            kill(self.command, number);
         }
         while let Ok(Some((pid, exit))) = reap() {
             if pid == self.command {
@@ -747,6 +817,29 @@ mod tests {
             .collect();
         std::fs::remove_dir_all(dir).unwrap();
         lost
+    }
+
+    #[test]
+    fn a_signal_for_both_is_from_the_terminal() {
+        let begin = Instant::now();
+        let (soon, late) = (begin + Both::WAIT / 2, begin + Both::WAIT * 2);
+        let mut b = Both::default();
+        for (one, other) in [(Reached::Front, Reached::Keeper), (Reached::Keeper, Reached::Front)] {
+            b.add(libc::SIGINT, one, begin);
+            assert_eq!(b.alone(soon), None);
+            b.add(libc::SIGINT, other, soon);
+            assert_eq!(b.alone(late), None);
+            // Only one of the two: somebody used kill().
+            b.add(libc::SIGINT, one, begin);
+            b.add(libc::SIGHUP, other, begin);
+            assert_eq!((b.alone(late), b.alone(late), b.alone(late)), (Some(libc::SIGINT), Some(libc::SIGHUP), None));
+        }
+        // Ctrl-C twice, seen in any order.
+        b.add(libc::SIGINT, Reached::Front, begin);
+        b.add(libc::SIGINT, Reached::Front, begin);
+        b.add(libc::SIGINT, Reached::Keeper, begin);
+        b.add(libc::SIGINT, Reached::Keeper, begin);
+        assert_eq!(b.alone(late), None);
     }
 
     #[test]

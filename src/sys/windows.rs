@@ -380,7 +380,7 @@ pub fn try_lock(f: &LockFile, at: i64) -> io::Result<bool> {
     if mine.contains(&at) {
         return Ok(true);
     }
-    for _ in 0..20 {
+    for _ in 0..200 {
         if f.lock(at, at + 1, LOCKFILE_EXCLUSIVE_LOCK)? {
             mine.insert(at);
             return Ok(true);

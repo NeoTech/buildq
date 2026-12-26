@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use super::unix::{check, mask_change, FORWARD};
+use super::unix::{check, mask_change, Sender, FORWARD};
 use super::{Bounds, Exit, JobServer, Process, Wake};
 use crate::brake::{Level, Pressure};
 
@@ -196,21 +196,18 @@ pub(super) fn wait_for_hangup(fd: RawFd) {
 
 pub(super) struct Signal {
     pub number: i32,
-    /// Sent by a process with kill(); false for Ctrl-C and the like, which the
-    /// terminal sends to the whole foreground group by itself.
-    pub from_process: bool,
+    pub from: Sender,
 }
 
 /// Where the handler writes. One for each process.
 static TELL: AtomicI32 = AtomicI32::new(-1);
 
-/// Writes two bytes into our own pipe. write(2) is safe in a handler.
-extern "C" fn on_signal(number: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+/// Writes one byte into our own pipe. write(2) is safe in a handler.
+extern "C" fn on_signal(number: libc::c_int) {
     unsafe {
         let error = *libc::__error();
-        let from_process = !info.is_null() && (*info).si_pid != 0;
-        let b = [number as u8, u8::from(from_process)];
-        libc::write(TELL.load(Ordering::Relaxed), b.as_ptr().cast(), b.len());
+        let b = number as u8;
+        libc::write(TELL.load(Ordering::Relaxed), (&raw const b).cast(), 1);
         *libc::__error() = error;
     }
 }
@@ -250,11 +247,11 @@ fn set_mask(bits: u64) {
     mask_change(libc::SIG_SETMASK, &sigs);
 }
 
-/// Can this signal be from the terminal?
+/// Can this signal be from the terminal? It sends only these three, and only to
+/// its foreground group.
 ///
-/// A signal without the number of a sender is not proof: macOS sometimes leaves
-/// the number out for kill() too, most of all while we start or fork. But the
-/// terminal sends only these three, and only to its foreground group.
+/// The number of the sender in siginfo_t does not help: in the CI it was missing
+/// for some signals from kill(), and there for some Ctrl-C.
 fn terminal_sends(number: i32) -> bool {
     matches!(number, libc::SIGINT | libc::SIGQUIT | libc::SIGHUP)
         && std::fs::File::open("/dev/tty").is_ok_and(|t| unsafe { libc::tcgetpgrp(t.as_raw_fd()) == libc::getpgrp() })
@@ -274,9 +271,9 @@ impl Signals {
                     continue;
                 }
                 let mut new: libc::sigaction = std::mem::zeroed();
-                let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) = on_signal;
+                let handler: extern "C" fn(libc::c_int) = on_signal;
                 new.sa_sigaction = handler as libc::sighandler_t;
-                new.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+                new.sa_flags = libc::SA_RESTART;
                 libc::sigfillset(&mut new.sa_mask);
                 check(libc::sigaction(s, &new, std::ptr::null_mut()))?;
             }
@@ -295,11 +292,11 @@ impl Signals {
     }
 
     pub fn next(&self) -> Option<Signal> {
-        let mut b = [0u8; 2];
-        let n = unsafe { libc::read(self.read.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
-        let [number, has_sender] = b;
-        let number = i32::from(number);
-        (n == 2).then(|| Signal { number, from_process: has_sender != 0 || !terminal_sends(number) })
+        let mut b = 0u8;
+        let n = unsafe { libc::read(self.read.as_raw_fd(), (&raw mut b).cast(), 1) };
+        let number = i32::from(b);
+        let from = if terminal_sends(number) { Sender::Unknown } else { Sender::Process };
+        (n == 1).then_some(Signal { number, from })
     }
 
     pub fn wake(&self) -> Wake {
