@@ -98,6 +98,11 @@ pub type LockFile = File;
 /// The path of the job server is in CARGO_MAKEFLAGS, which is split at spaces.
 pub const STATE_PATH_TRAVELS: bool = true;
 
+/// For systems where a file that is being replaced cannot be opened. Not here.
+pub fn patient<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    f()
+}
+
 /// Open it only to look.
 pub fn open_to_look(p: &Path) -> io::Result<File> {
     File::open(p)

@@ -234,7 +234,7 @@ impl From<String> for Failed {
 impl Book {
     pub fn open(cfg: &Config) -> Result<Book, String> {
         let link = cfg.file.clone().ok_or("no place for a config file: set BUILDQ_CONFIG")?;
-        let path = match std::fs::canonicalize(&link) {
+        let path = match sys::patient(|| std::fs::canonicalize(&link)) {
             Ok(p) => p,
             Err(e) if e.kind() == ErrorKind::NotFound && link.symlink_metadata().is_err() => link,
             Err(e) => return Err(format!("cannot use {}: {e}", link.display())),
@@ -279,7 +279,7 @@ impl Book {
 }
 
 fn read(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
+    match sys::patient(|| std::fs::read_to_string(path)) {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),

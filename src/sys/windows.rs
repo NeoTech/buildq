@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, HANDLE, INVALID_HANDLE_VALUE,
-    STATUS_CONTROL_C_EXIT, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DELETE_PENDING, ERROR_IO_PENDING,
+    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, STATUS_CONTROL_C_EXIT, WAIT_ABANDONED,
+    WAIT_FAILED, WAIT_OBJECT_0,
 };
 #[cfg(feature = "tui")]
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -339,6 +340,26 @@ pub fn access(_: &Path) -> Access {
     Access
 }
 
+/// Windows refuses to open or rename a file for a moment while another program
+/// replaces it, or while a virus scanner or an editor has it open. So try again
+/// for half a second.
+pub fn patient<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let begin = Instant::now();
+    loop {
+        match f() {
+            Err(e) if in_use(&e) && begin.elapsed() < Duration::from_millis(500) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn in_use(e: &io::Error) -> bool {
+    let all = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_DELETE_PENDING];
+    all.iter().any(|n| e.raw_os_error() == Some(*n as i32))
+}
+
 /// Put this text into the file `new`, which must not exist, and then give it the
 /// name `path`. Others see the old file or the new one, never a part of it.
 pub fn replace(new: &Path, path: &Path, text: &str, _: Access) -> io::Result<()> {
@@ -346,17 +367,7 @@ pub fn replace(new: &Path, path: &Path, text: &str, _: Access) -> io::Result<()>
     f.write_all(text.as_bytes())?;
     f.sync_all()?;
     drop(f);
-    // A virus scanner or an editor may have the old file open for a moment.
-    let mut tries = 0;
-    loop {
-        match std::fs::rename(new, path) {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < 50 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            result => return result,
-        }
-    }
+    patient(|| std::fs::rename(new, path))
 }
 
 // ---- locks -----------------------------------------------------------------

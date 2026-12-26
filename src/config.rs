@@ -169,7 +169,7 @@ impl Config {
     fn read(env: Env) -> Result<(Option<PathBuf>, String), String> {
         let given = env("BUILDQ_CONFIG").is_some_and(|v| !v.is_empty());
         let path = Self::path(env);
-        let text = match path.as_ref().map(std::fs::read_to_string) {
+        let text = match path.as_ref().map(|p| sys::patient(|| std::fs::read_to_string(p))) {
             None => String::new(),
             Some(Ok(t)) => t,
             Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound && !given => String::new(),

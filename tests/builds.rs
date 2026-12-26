@@ -218,6 +218,7 @@ impl Lab {
     }
 
     /// Processes of the steps that have begun.
+    #[cfg(unix)]
     fn step_pids(&self) -> Vec<i32> {
         let log = self.read("log");
         log.lines().filter(|l| l.starts_with('+')).map(|l| l.rsplit(' ').next().unwrap().parse().unwrap()).collect()
@@ -359,22 +360,35 @@ fn a_kernel_without_pressure_files_means_no_brake() {
     assert_eq!(lab.peak(None), 2);
 }
 
+/// Is a process of a step of this build there?
+#[cfg(unix)]
+fn step_runs(lab: &Lab, _: &str) -> bool {
+    lab.step_pids().into_iter().any(alive)
+}
+
+/// Windows gives the number of a dead process to a new one at once, often to one of
+/// another test. So look at the command lines.
+#[cfg(windows)]
+fn step_runs(_: &Lab, name: &str) -> bool {
+    system::list().contains(&format!(" step {name} "))
+}
+
 #[test]
 fn threads_come_back_after_kill_9() {
     let lab = Lab::new("kill9");
     for n in 0.. {
         fs::write(lab.dir.join("log"), "").unwrap();
-        let mut a = lab.steps(&format!("victim{n}"), 100_000, 4);
+        let name = format!("victim{n}");
+        let mut a = lab.steps(&name, 100_000, 4);
         until("it uses all threads", || lab.peak(None) == 4);
+        until("a step is seen", || step_runs(&lab, &name));
         let all = chain(a.0.id());
         let Some((victim, pid)) = all.get(n) else { break };
         kill_hard(*pid);
         assert!(was_killed_hard(end_of(&mut a.0)), "{victim}");
         lab.until_status("threads  0 of 4");
         lab.until_status("running  0");
-        for p in lab.step_pids() {
-            until("no step is left", || !alive(p));
-        }
+        until("no step is left", || !step_runs(&lab, &name));
         let next = format!("after-{victim}");
         ok(&mut lab.steps(&next, 8, 4));
         assert_eq!(lab.peak(Some(&next)), 4);
@@ -903,7 +917,9 @@ fn a_faulty_file_changes_nothing_for_a_running_build() {
     let status = lab.status();
     assert!(status.contains("MISTAKE  in the config file") && status.contains("`many`"), "{status}");
     more_steps(&lab, "a", 10);
-    assert_eq!(lab.peak_from_here(|| more_steps(&lab, "a", 10)), 4);
+    // It still uses all of them. On a busy machine not in each ten steps.
+    until("four at once", || lab.peak_from_here(|| more_steps(&lab, "a", 10)) == 4);
+    assert_eq!(lab.peak(None), 4);
     // `set` does not build on a file that nobody can read.
     let out = lab.run(&["set", "max_runs", "1"]);
     assert_eq!(out.status.code(), Some(125));
