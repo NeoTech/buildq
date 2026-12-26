@@ -288,12 +288,14 @@ killed, so buildq looks at least each 0.25 s.
 
 **Signals.** There is no signalfd. A handler writes the number of the signal into
 a pipe. A signal that the caller ignores (`nohup`) stays ignored, also for the
-command. buildq must not send Ctrl-C a second time, because the terminal
-gives it to the whole group itself. A signal from the terminal has no number of a
-sender. But macOS sometimes leaves out the number for `kill` too, mostly while a
-process starts. So buildq passes on each signal, except INT, QUIT and HUP without a
-sender while it is in the foreground of a terminal. In that one case a `kill -INT`
-to buildq alone can be lost. TERM is never lost.
+command. buildq must not send Ctrl-C a second time, because the
+terminal gives it to the whole group itself. Linux says who sent a signal. On macOS
+that number was wrong in both ways in the CI: missing for some signals from `kill`,
+and there for some Ctrl-C. So buildq does not use it. TERM and the USR signals never
+come from the terminal and are passed on at once. INT, QUIT and HUP can, if buildq is
+in the foreground of a terminal. Then the front tells the keeper what it got. If both
+got the signal, it was the terminal. If only one of them has it after 1 s, it was
+`kill`, and the keeper passes it on.
 
 **Pressure.** macOS has no number for the time that is lost. It has a level for
 the memory: normal, warning or critical. The brake is on while it is critical. It
