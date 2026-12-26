@@ -1,7 +1,7 @@
 # buildq
 
-Run several builds on one Linux machine without letting them fight for the
-processor, the memory and the disk.
+Run several builds on one machine without letting them fight for the processor,
+the memory and the disk. For Linux and macOS.
 
     buildq cargo test
 
@@ -45,7 +45,7 @@ command. This is `buildq top`, the live view:
 
 ## Install
 
-You need Linux and Rust 1.88 or later.
+You need Linux or macOS, and Rust 1.88 or later. The command is the same on both.
 
     cargo install --locked --git https://github.com/NeoTech/buildq
 
@@ -171,7 +171,7 @@ the others.
 | `scope` | `BUILDQ_SCOPE` | `on` | put each build in its own systemd scope, for the next four settings | builds that start later |
 | `cpu_weight` | `BUILDQ_CPU_WEIGHT` | `50` | share of the processor when it is full; normal programs have 100 | builds that start later |
 | `memory_high` | `BUILDQ_MEMORY_HIGH` | `60%` | above this, one build is slowed down | builds that start later |
-| `memory_max` | `BUILDQ_MEMORY_MAX` | `70%` | one build never has more than this; the rest goes to swap, and when that is full too, Linux ends the build | builds that start later |
+| `memory_max` | `BUILDQ_MEMORY_MAX` | `70%` | one build never has more than this; the rest goes to swap, and when that is full too, Linux ends the build. Not on macOS | builds that start later |
 | `swap_max` | `BUILDQ_SWAP_MAX` | `off` | most swap for one build; with `0`, a build that needs more than `memory_max` is ended at once | builds that start later |
 | `makeflags` | `BUILDQ_MAKEFLAGS` | `off` | offer the pool to make and ninja too | builds that start later |
 | `log` | `BUILDQ_LOG` | `~/.local/state/buildq/runs.log` | the run log, or `off` | a new buildq |
@@ -225,6 +225,28 @@ If your kernel does not measure pressure, `buildq --status` says so. Then there
 is no brake, and `max_threads_per_run` also holds for a build that is alone. The
 same is true when both high values are `off`.
 
+## On macOS
+
+Everything above works the same, with these differences:
+
+| | Linux | macOS |
+|---|---|---|
+| Disk pressure | measured, with a brake | not measured, so there is no brake for the disk. The settings `disk_pressure_*` do nothing |
+| Memory pressure | in percent | one of three levels: from "warning" on, builds are careful; the brake is on while the level is "critical". Of `memory_pressure_high` only `off` counts |
+| Processor weight and memory limit for one build | with systemd | none. `scope`, `cpu_weight`, `memory_high`, `memory_max` and `swap_max` do nothing |
+| Free memory | `MemAvailable` of the kernel | free pages, file pages and pages that a program marked as not needed |
+| A build that is killed with `kill -9` | its threads are free at once | its threads are free at once; the others notice it within 0.25 s |
+| Both buildq processes of a build killed in the same moment | the command ends | the command runs on, outside the pool |
+| `make` of the system | GNU make 4.4 or later can share the pool | version 3.81, which cannot. With `makeflags = on` it starts as many steps as `threads`, outside the pool, so leave that off |
+| Shared state | `/run/user/<your id>/buildq` | `~/.cache/buildq` |
+
+- If you set something that does nothing, buildq says so at each start of a build.
+  `buildq --status`, `buildq top` and `buildq set` say what is not measured.
+- So on macOS nothing holds back many large links on a slow disk. Set `threads` or
+  `max_threads_per_run` lower if you see that.
+- The automatic tests run on macOS 26 (Apple Silicon) and macOS 15 (Intel). Other
+  versions are not tested.
+
 ## With sccache
 
 It works together. There are two things to know.
@@ -251,7 +273,7 @@ the memory limit of a build do not count for compilers that sccache runs.
 
 ## Limits
 
-- **Linux only.** On other systems the program says so and stops.
+- **Linux and macOS only.** On other systems it does not build.
 - **It never ends a step that runs, also not a link.** A build that is alone on a
   quiet machine can start as many links at once as the pool has threads, and the
   brake can only hold back what comes after them. If that is too much for your
@@ -274,8 +296,9 @@ the memory limit of a build do not count for compilers that sccache runs.
 **Not tested:** real containers, ninja, make older than 4.4, a kernel without
 inotify, systemd that may not set the limits, the brake with a real overloaded
 disk (the tests give it invented numbers; a real memory load was tried), and
-the death of both buildq processes in the same moment. The automatic tests use
-pools of at most 4 threads.
+the death of both buildq processes in the same moment. On macOS also: sccache, a
+newer GNU make, a real high memory pressure, and several large builds over hours.
+The automatic tests use pools of at most 4 threads.
 
 ## How it works, in short
 
@@ -283,15 +306,15 @@ pools of at most 4 threads.
 2. Each build has a small pipe that cargo and rustc already understand, the "job
    server" of GNU make: take a byte before a step, put it back after.
 3. buildq puts a byte into the pipe only after it has locked a thread for it.
-4. The locks are file locks, so Linux frees them when a build dies, even with
+4. The locks are file locks, so the system frees them when a build dies, even with
    `kill -9`.
 5. Each build always has one thread, so it can always go on.
 6. When another build wants more, builds above their fair share take bytes back
    as their steps end.
 7. The queue is a table in the same file: `--first` before the others, then by
    arrival.
-8. A build runs in its own systemd scope with a processor weight and a memory
-   limit.
+8. On Linux, a build runs in its own systemd scope with a processor weight and a
+   memory limit.
 9. Running builds look at the config file once each second.
 10. There is no server. Each buildq does its part and ends with its command.
 

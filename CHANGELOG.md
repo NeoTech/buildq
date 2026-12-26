@@ -2,6 +2,7 @@
 
 ## Not released
 
+- macOS, on Apple Silicon and Intel. README.md says what is different there.
 - `buildq top` ends when its terminal is gone. It stayed, and used a whole
   processor.
 

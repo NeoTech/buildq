@@ -265,10 +265,60 @@ same few milliseconds could be lost; it is then in no copy.
 The checks for a new value are stricter than those for reading the file: a file
 from an older version or a larger machine must still work.
 
+## 10. macOS
+
+`src/sys/` has everything that depends on the system. The queue, the pool and the
+views are the same code on both. The parts of Linux that macOS does not have:
+
+**Locks.** macOS has open file description locks too (`F_OFD_SETLK`), with the same
+rules: they belong to the open file and end with its last user. buildq tries one
+at the start, and stops with a message if the file system refuses it.
+
+**The pipe.** On macOS a named pipe has two ends inside, also for one descriptor that
+reads and writes. The number of unread bytes is right only for a descriptor that
+can do nothing but read, so buildq has one for that question.
+
+**inotify.** kqueue reports writes of the state file. For the job server it reports
+that there is new room in the pipe, which happens each time that a client reads a
+byte. It does not report that the kernel freed the locks of a build that was
+killed, so buildq looks at least each 0.25 s.
+
+**Signals.** There is no signalfd. A handler writes the number of the signal into
+a pipe. A signal that the caller ignores (`nohup`) stays ignored, also for the
+command. A signal from `kill` carries the number of its sender. One from the
+terminal does not, and buildq does not send it a second time.
+
+**Pressure.** macOS has no number for the time that is lost. It has a level for
+the memory: normal, warning or critical. The brake is on while it is critical. It
+does not wait for "normal", as the low mark on Linux would suggest: a machine with
+little memory can stay at "warning" for hours, and a build would have one thread
+all that time. While there is a warning, and for 60 s after the brake was on, no
+build goes above the limit for one build. For the disk there is nothing.
+buildq does not make up a number for it.
+
+**Nothing left over.** A process that loses its parent goes to launchd, and nothing
+tells later where it came from. There is also no signal for a child when its
+parent dies. So front and keeper each have a thread that keeps a list of all
+processes of the build: kqueue reports each fork and each end of a process that is
+in the list, and the thread then adds the new children. With that list
+
+- the front ends the whole build when the keeper is killed,
+- the keeper ends it when the front is killed or the build is interrupted.
+
+Weaker than on Linux are two cases. When both are killed in the same moment, nobody
+is left, and the command runs on outside the pool. And a process that starts
+another one and ends before the thread has looked can hide it.
+
+**The start of a command** needs no helper, because there is no systemd-run between.
+
+**make.** The `make` of macOS is version 3.81. It does not know `--jobserver-auth`.
+With `makeflags = on` it reports no error. It takes only the `-j` from the variable
+and starts that many steps, outside the pool (there is a test for it). `makeflags`
+is off by default.
+
 ## Not done
 
 - One pool for several users.
 - Limits for test programs in number of threads. The weight is enough for a fair
   share, but many test threads still run at once.
-- Other systems than Linux: the locks, inotify, the parent death signal and
-  scopes all have no direct replacement there.
+- Other systems than Linux and macOS.

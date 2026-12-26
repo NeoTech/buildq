@@ -391,6 +391,12 @@ mod tests {
         }
         assert_eq!((total(), a.take_token(8, &ta), b.take_token(4, &tb)), (8, None, None));
         drop((a, b));
+        // Another test may start a process now. Until its exec, that one has a
+        // copy of all our open files, and so the locks.
+        let begin = std::time::Instant::now();
+        while total() > 0 && begin.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(total(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
