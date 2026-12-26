@@ -3,7 +3,7 @@ name = "buildq"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Run several builds on one Linux machine without letting them fight for processor and memory"
+description = "Run several builds on one machine without letting them fight for processor and memory"
 license = "Apache-2.0"
 repository = "https://github.com/NeoTech/buildq"
 readme = "README.md"
@@ -11,12 +11,32 @@ keywords = ["build", "jobserver", "queue", "cargo", "tui"]
 categories = ["command-line-utilities", "development-tools::build-utils"]
 
 [dependencies]
-libc = "0.2.169"
 ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.169"
+
+# The declarations of the Windows API. crossterm uses this version too.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
 
 [features]
 default = ["tui"]
-# The live view, `buildq top`. Without it, libc is the only dependency.
+# The live view, `buildq top`. Without it, the only dependency is
+# libc, or windows-sys on Windows.
 tui = ["dep:ratatui"]
 
 [lints.clippy]

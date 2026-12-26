@@ -2,10 +2,13 @@
 //! and the memory.
 //!
 //! Linux measures pressure (PSI) in /proc/pressure: the share of time in which
-//! all work stood still because it waited for the disk or for memory.
+//! all work stood still because it waited for the disk or for memory. macOS only
+//! tells one of three levels for the memory.
 
 use std::collections::VecDeque;
 use std::path::Path;
+
+use crate::sys;
 
 /// `avg10` of the kernel needs many seconds to show a sudden load. So we also
 /// look at the raw counter over this time.
@@ -34,6 +37,50 @@ pub struct Reading {
     pub some10: f64,
 }
 
+/// What a system says about its memory when it does not measure a time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // Linux makes no levels.
+pub enum Level {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// One look at the pressure.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // Linux makes no levels.
+pub enum Pressure {
+    /// The share of time in which work stood still.
+    Stall(Reading),
+    Level(Level),
+}
+
+impl Pressure {
+    /// The two marks are for percent. A level has its own: from a warning on
+    /// builds are careful, and the brake is on while it is critical.
+    pub fn above_low(self, limits: Limits) -> bool {
+        match self {
+            Pressure::Stall(r) => r.avg10 >= limits.low,
+            Pressure::Level(l) => l != Level::Normal,
+        }
+    }
+
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub fn above_high(self, limits: Limits) -> bool {
+        match self {
+            Pressure::Stall(r) => r.avg10 >= limits.high,
+            Pressure::Level(l) => l == Level::Critical,
+        }
+    }
+
+    pub fn stall(self) -> Option<Reading> {
+        match self {
+            Pressure::Stall(r) => Some(r),
+            Pressure::Level(_) => None,
+        }
+    }
+}
+
 fn parse(text: &str) -> Option<Reading> {
     let field = |line: &str, name: &str| {
         let line = text.lines().find_map(|l| l.strip_prefix(line))?;
@@ -44,9 +91,15 @@ fn parse(text: &str) -> Option<Reading> {
     Some(Reading { avg10, total: field("full ", "total")? as u64, some10 })
 }
 
-/// Disk and memory; None where the kernel has no such file.
-pub fn read(dir: &Path) -> [Option<Reading>; 2] {
-    ["io", "memory"].map(|f| parse(&std::fs::read_to_string(dir.join(f)).ok()?))
+/// Disk and memory; None for what the system does not measure. The tests bring
+/// their own files.
+pub fn read(dir: Option<&Path>) -> [Option<Pressure>; 2] {
+    dir.map_or_else(sys::pressure, read_files)
+}
+
+/// Files in the format of Linux. None where there is no such file.
+pub fn read_files(dir: &Path) -> [Option<Pressure>; 2] {
+    ["io", "memory"].map(|f| parse(&std::fs::read_to_string(dir.join(f)).ok()?).map(Pressure::Stall))
 }
 
 pub struct Brake {
@@ -54,7 +107,7 @@ pub struct Brake {
     limits: [Option<Limits>; 2],
     /// Which of the two the kernel measures.
     measured: [bool; 2],
-    history: VecDeque<(u64, [Option<Reading>; 2])>,
+    history: VecDeque<(u64, [Option<Pressure>; 2])>,
     on: [bool; 2],
     /// The pressure is above the low mark, or the brake was on a short time ago.
     careful: bool,
@@ -94,7 +147,7 @@ impl Brake {
         self.active() && self.history.back().is_none_or(|(t, _)| now >= t + SAMPLE_MS)
     }
 
-    pub fn update(&mut self, now: u64, new: [Option<Reading>; 2]) {
+    pub fn update(&mut self, now: u64, new: [Option<Pressure>; 2]) {
         while self.history.get(1).is_some_and(|(t, _)| t + WINDOW_MS <= now) {
             self.history.pop_front();
         }
@@ -108,8 +161,14 @@ impl Brake {
                 *on = false;
                 continue;
             };
+            let Pressure::Stall(r) = r else {
+                // A level is no average, so there is nothing to smooth.
+                *on = r.above_high(limits);
+                above_low |= r.above_low(limits);
+                continue;
+            };
             let mut v = r.avg10;
-            if let Some((t, Some(o))) = old.map(|(t, o)| (t, o.get(i).copied().flatten())) {
+            if let Some((t, Some(o))) = old.map(|(t, o)| (t, o.get(i).copied().flatten().and_then(Pressure::stall))) {
                 // Too short a time would make a small hiccup look large.
                 let ms = now.saturating_sub(t);
                 if ms >= WINDOW_MS / 2 {
@@ -155,8 +214,35 @@ mod tests {
 
     const L: [Option<Limits>; 2] = [Some(Limits { high: 20.0, low: 5.0 }); 2];
 
-    fn avg(v: f64) -> [Option<Reading>; 2] {
-        [Some(Reading { avg10: v, total: 0, some10: 0.0 }), None]
+    fn stall(avg10: f64, total: u64) -> Option<Pressure> {
+        Some(Pressure::Stall(Reading { avg10, total, some10: 0.0 }))
+    }
+
+    fn avg(v: f64) -> [Option<Pressure>; 2] {
+        [stall(v, 0), None]
+    }
+
+    #[test]
+    fn a_critical_level_puts_the_brake_on_and_a_warning_makes_careful() {
+        let level = |l| [None, Some(Pressure::Level(l))];
+        let mut b = Brake::new(L, false, 0);
+        b.update(0, level(Level::Normal));
+        assert_eq!((b.on(), b.allowed(24, 8, true)), (false, 24));
+        b.update(250, level(Level::Warning));
+        assert_eq!((b.on(), b.allowed(24, 8, true)), (false, 8));
+        b.update(500, level(Level::Critical));
+        assert_eq!((b.on(), b.allowed(24, 8, true)), (true, 1));
+        // A machine can stay at the warning for hours: builds go on, but carefully.
+        b.update(750, level(Level::Warning));
+        assert_eq!((b.on(), b.allowed(24, 8, true), b.growth_wait(3, 8, 0)), (false, 8, 0));
+        b.update(1000, level(Level::Normal));
+        assert_eq!(b.allowed(24, 8, true), 8);
+        b.update(62_000, level(Level::Normal));
+        assert_eq!(b.allowed(24, 8, true), 24);
+        // Switched off for the memory: the level does not count.
+        b.set_limits([L[0], None]);
+        b.update(62_250, level(Level::Critical));
+        assert!(!b.on());
     }
 
     #[test]
@@ -182,7 +268,7 @@ mod tests {
 
     #[test]
     fn disk_and_memory_have_their_own_limits() {
-        let r = |v| Some(Reading { avg10: v, total: 0, some10: 0.0 });
+        let r = |v| stall(v, 0);
         let limits = [Some(Limits { high: 40.0, low: 30.0 }), Some(Limits { high: 10.0, low: 2.0 })];
         let mut b = Brake::new(limits, false, 0);
         for (i, (disk, memory, on)) in
@@ -206,7 +292,7 @@ mod tests {
         let mut seen = None;
         for t in (0..4000).step_by(250) {
             let lost = u64::saturating_sub(t, 1000) * 500;
-            b.update(t, [Some(Reading { avg10: 1.0, total: 5_000_000 + lost, some10: 0.0 }), None]);
+            b.update(t, [stall(1.0, 5_000_000 + lost), None]);
             if b.on() && seen.is_none() {
                 seen = Some(t);
             }

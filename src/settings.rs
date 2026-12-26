@@ -1,9 +1,7 @@
 //! Changing settings: the config file is read again while builds run, and
 //! `buildq set` and `buildq top` write it.
 
-use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::config::{environment, fixed_by, split_line, Config, Machine};
@@ -15,14 +13,8 @@ use crate::sys;
 /// one look to the next, because an editor may be in the middle of writing it.
 const LOOK_MS: u64 = 1000;
 
-/// Changes when somebody writes or replaces the file. None: no file.
-type Stamp = Option<(i64, i64, u64, u64)>;
-
-fn stamp(path: Option<&Path>) -> Stamp {
-    // Follows a link, so a new target counts too.
-    let m = std::fs::metadata(path?).ok()?;
-    Some((m.mtime(), m.mtime_nsec(), m.len(), m.ino()))
-}
+/// None: no file.
+type Stamp = Option<sys::Stamp>;
 
 /// The settings of a process that lives for a while.
 pub struct Live {
@@ -46,7 +38,7 @@ impl Live {
             return false;
         }
         self.next = now + LOOK_MS;
-        let stamp = stamp(self.cfg.file.as_deref());
+        let stamp = self.cfg.file.as_deref().and_then(sys::stamp);
         let quiet = self.seen.replace(stamp) == Some(stamp);
         if !quiet || self.used == Some(stamp) {
             return false;
@@ -146,7 +138,8 @@ pub fn list(cfg: &Config, error: Option<&str>) -> String {
     }
     let names = SETTINGS.iter().map(|s| (s.name, s.when)).chain([("paused", "waiting builds, in about 3 s")]);
     for (name, when) in names {
-        out += &format!("{name:<22} {:<8} {:<34} for {when}\n", value(cfg, name), source(cfg, name));
+        let when = sys::no_effect(name).map_or(format!("for {when}"), |why| format!("no effect: {why}"));
+        out += &format!("{name:<22} {:<8} {:<34} {when}\n", value(cfg, name), source(cfg, name));
     }
     out
 }
@@ -155,7 +148,7 @@ pub fn list(cfg: &Config, error: Option<&str>) -> String {
 
 /// Is this a good file? Stricter than reading it, which must work with old files.
 fn check(text: &str, file: &Path, names: &[&str], machine: &Machine) -> Result<(), String> {
-    let home = environment("HOME").map(PathBuf::from);
+    let home = sys::home(&environment);
     let c = Config::build(text, Some(file.into()), &|_| None, machine, home.as_deref())?;
     let [per_run, max_runs] = c.written;
     if c.threads > machine.processors {
@@ -241,7 +234,7 @@ impl From<String> for Failed {
 impl Book {
     pub fn open(cfg: &Config) -> Result<Book, String> {
         let link = cfg.file.clone().ok_or("no place for a config file: set BUILDQ_CONFIG")?;
-        let path = match std::fs::canonicalize(&link) {
+        let path = match sys::real_path(&link) {
             Ok(p) => p,
             Err(e) if e.kind() == ErrorKind::NotFound && link.symlink_metadata().is_err() => link,
             Err(e) => return Err(format!("cannot use {}: {e}", link.display())),
@@ -277,16 +270,16 @@ impl Book {
         if new == old {
             return Ok(());
         }
-        let mode = std::fs::metadata(&self.path).map_or(0o600, |m| m.permissions().mode() & 0o777);
+        let access = sys::access(&self.path);
         if self.text.is_some() {
-            replace(&with_end(&self.path, ".bak"), old, mode).map_err(fail)?;
+            replace(&with_end(&self.path, ".bak"), old, access).map_err(fail)?;
         }
-        replace(&self.path, &new, mode).map_err(fail)
+        replace(&self.path, &new, access).map_err(fail)
     }
 }
 
 fn read(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
+    match sys::patient(|| std::fs::read_to_string(path)) {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
@@ -300,19 +293,10 @@ fn with_end(path: &Path, end: &str) -> PathBuf {
 }
 
 /// Others see the old file or the new one, never a part of it.
-fn replace(path: &Path, text: &str, mode: u32) -> std::io::Result<()> {
+fn replace(path: &Path, text: &str, access: sys::Access) -> std::io::Result<()> {
     let temporary = with_end(path, &format!(".new-{}", std::process::id()));
     let _ = std::fs::remove_file(&temporary);
-    let write = || {
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
-        f.write_all(text.as_bytes())?;
-        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        f.sync_all()?;
-        std::fs::rename(&temporary, path)?;
-        // The rename itself reaches the disk with the folder.
-        path.parent().map_or(Ok(()), |p| File::open(p).and_then(|d| d.sync_all()).or(Ok(())))
-    };
-    let result = write();
+    let result = sys::replace(&temporary, path, text, access);
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
@@ -345,6 +329,9 @@ pub fn set(cfg: &Config, name: &str, value: &str) -> Result<String, String> {
     let mut out = format!("{name} = {value}\n");
     if let Some(var) = names.iter().find_map(|n| fixed_by(&environment, n)) {
         out += &format!("but {var} is set here, and that wins\n");
+    }
+    if let Some(why) = sys::no_effect(name).filter(|_| value != "off") {
+        out += &format!("but it does nothing here: {why}\n");
     }
     Ok(out)
 }

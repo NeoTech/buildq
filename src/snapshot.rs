@@ -1,16 +1,15 @@
 //! What all builds do now, for `--status` and `top`. Looks only: takes no lock
 //! and no thread, and changes nothing.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use crate::brake::{self, Reading};
+use crate::brake::{self, Pressure};
 use crate::config::Config;
 use crate::run::available_memory;
 use crate::state::{Phase, Shared};
-use crate::sys::{self, Stat};
+use crate::sys::{self, Process};
 
 #[derive(Clone, Debug, Default)]
 pub struct Build {
@@ -39,7 +38,7 @@ pub struct Snapshot {
     pub threads: usize,
     pub free: Option<u64>,
     /// Disk and memory.
-    pub pressure: [Option<Reading>; 2],
+    pub pressure: [Option<Pressure>; 2],
 }
 
 pub fn take(cfg: &Config) -> Snapshot {
@@ -52,29 +51,22 @@ pub fn take(cfg: &Config) -> Snapshot {
     for (slot, r) in &all {
         let Some(shared) = &shared else { break };
         let running = r.phase == Phase::Running;
-        // Bytes in the fifo are threads that the build may use but does not.
-        let spare = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(shared.fifo_path(*slot))
-            .map_or(0, |f| sys::unread(&f))
-            .min(usize::from(r.held).saturating_sub(1));
+        // What its job server offers are threads that the build may use but does not.
+        let spare = sys::offered(&shared.dir, *slot).min(usize::from(r.held).saturating_sub(1));
         unused += spare;
         let (command, key) = shared.command_and_key(*slot);
         builds.push(Build {
             pid: r.pid,
             running,
             first: r.first,
-            stopped: sys::stat(r.pid).is_some_and(|s| matches!(s.state, 'T' | 't')),
+            stopped: sys::is_stopped(r.pid),
             braked: r.braked,
             pool: usize::from(r.threads),
             faulty: r.faulty,
             threads: usize::from(r.held) - spare,
             age: now.saturating_sub(r.since) / 1000,
             key: clean(&key),
-            folder: std::fs::read_link(format!("/proc/{}/cwd", r.pid))
-                .map(|p| clean(&p.to_string_lossy()))
-                .unwrap_or_default(),
+            folder: sys::folder_of(r.pid).map(|p| clean(&p.to_string_lossy())).unwrap_or_default(),
             command: clean(&command),
         });
     }
@@ -82,8 +74,8 @@ pub fn take(cfg: &Config) -> Snapshot {
     Snapshot {
         builds,
         threads: taken.saturating_sub(unused),
-        free: available_memory(&cfg.meminfo),
-        pressure: brake::read(&cfg.pressure_dir),
+        free: available_memory(cfg),
+        pressure: brake::read(cfg.pressure_dir.as_deref()),
     }
 }
 
@@ -140,11 +132,11 @@ fn is_compiler(name: &str) -> bool {
 }
 
 /// Count the steps below each of `roots`, with one look at the processes.
-pub fn steps(all: &[Stat], roots: &[i32]) -> Vec<Steps> {
+pub fn steps(all: &[Process], roots: &[i32]) -> Vec<Steps> {
     let mut found = vec![Steps::default(); roots.len()];
-    let by_pid: std::collections::HashMap<i32, &Stat> = all.iter().map(|s| (s.pid, s)).collect();
+    let by_pid: std::collections::HashMap<i32, &Process> = all.iter().map(|s| (s.pid, s)).collect();
     // The processes above, up to the build; empty if it belongs to no build.
-    let above = |s: &Stat| {
+    let above = |s: &Process| {
         let mut path = Vec::new();
         let mut at = s.ppid;
         while path.len() < 200 {
@@ -267,7 +259,7 @@ mod tests {
 
     #[test]
     fn counts_steps_not_processes() {
-        let p = |pid, ppid, name: &str| Stat { pid, ppid, name: name.into(), state: 'S', session: 1 };
+        let p = |pid, ppid, name: &str| Process { pid, ppid, name: name.into() };
         let all = [
             p(10, 1, "buildq"),
             p(11, 10, "cargo"),

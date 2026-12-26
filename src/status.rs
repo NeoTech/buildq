@@ -2,10 +2,11 @@
 
 use std::fmt::Write;
 
-use crate::brake::{Limits, Reading};
+use crate::brake::{Level, Limits, Pressure};
 use crate::config::Config;
 use crate::run::gib;
 use crate::snapshot::{self, Build};
+use crate::sys;
 
 pub fn text(cfg: &Config, error: Option<&str>) -> String {
     let now = snapshot::take(cfg);
@@ -37,11 +38,14 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
     let on = if now.builds.iter().any(|b| b.braked) { "ON, no new threads" } else { "off" };
     let pressure = match (cfg.pressure, now.pressure) {
         (_, [None, None]) => "not measured by this kernel, so there is no brake".into(),
-        ([None, None], [io, memory]) => {
-            format!("disk {}, memory {}; brake switched off", percent(io), percent(memory))
-        }
-        ([disk, mem], [io, memory]) => {
-            format!("disk {}, memory {}; brake {on} ({})", percent(io), percent(memory), marks([disk, mem]))
+        (limits, [io, memory]) => {
+            let disk = if io.is_none() { sys::no_effect("disk_pressure_high") } else { None };
+            let disk = disk.map_or(percent(io), |_| "not measured on this system".into());
+            let brake = match limits {
+                [None, None] => "switched off".into(),
+                _ => format!("{on} ({})", marks(limits, memory)),
+            };
+            format!("disk {disk}, memory {}; brake {brake}", percent(memory))
         }
     };
     let mut notes = String::new();
@@ -74,7 +78,11 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
     )
 }
 
-pub fn marks([disk, memory]: [Option<Limits>; 2]) -> String {
+/// When the brake goes on and off. `now` is the pressure of the memory.
+pub fn marks([disk, memory]: [Option<Limits>; 2], now: Option<Pressure>) -> String {
+    if let Some(Pressure::Level(_)) = now {
+        return memory.map_or("off for the memory", |_| "on while the memory level is critical").into();
+    }
     let show = |l: Option<Limits>| l.map_or("off".into(), |l| format!("on at {}%, off below {}%", l.high, l.low));
     if disk == memory {
         return show(disk);
@@ -82,8 +90,14 @@ pub fn marks([disk, memory]: [Option<Limits>; 2]) -> String {
     format!("disk {}; memory {}", show(disk), show(memory))
 }
 
-pub fn percent(r: Option<Reading>) -> String {
-    r.map_or("unknown".into(), |r| format!("{:.1}%", r.avg10))
+pub fn percent(p: Option<Pressure>) -> String {
+    match p {
+        None => "unknown".into(),
+        Some(Pressure::Stall(r)) => format!("{:.1}%", r.avg10),
+        Some(Pressure::Level(Level::Normal)) => "normal".into(),
+        Some(Pressure::Level(Level::Warning)) => "warning".into(),
+        Some(Pressure::Level(Level::Critical)) => "critical".into(),
+    }
 }
 
 pub fn clock(secs: u64) -> String {

@@ -265,10 +265,107 @@ same few milliseconds could be lost; it is then in no copy.
 The checks for a new value are stricter than those for reading the file: a file
 from an older version or a larger machine must still work.
 
+## 10. macOS
+
+`src/sys/` has everything that depends on the system. The queue, the pool and the
+views are the same code on both. The parts of Linux that macOS does not have:
+
+**Locks.** macOS has open file description locks too (`F_OFD_SETLK`), with the same
+rules: they belong to the open file and end with its last user. buildq tries one
+at the start, and stops with a message if the file system refuses it.
+
+**The pipe.** On macOS a named pipe has two ends inside, also for one descriptor that
+reads and writes. The number of unread bytes is right only for a descriptor that
+can do nothing but read, so buildq has one for that question.
+Linux gives a byte that comes back to the reader that has waited longest. macOS
+wakes all of them. So when a busy build must give up a thread, it starts at most one
+more step on Linux, and on macOS about one on average, but sometimes up to ten.
+
+**inotify.** kqueue reports writes of the state file. For the job server it reports
+that there is new room in the pipe, which happens each time that a client reads a
+byte. It does not report that the kernel freed the locks of a build that was
+killed, so buildq looks at least each 0.25 s.
+
+**Signals.** There is no signalfd. A handler writes the number of the signal into
+a pipe. A signal that the caller ignores (`nohup`) stays ignored, also for the
+command. buildq must not send Ctrl-C a second time, because the
+terminal gives it to the whole group itself. Linux says who sent a signal. On macOS
+that number was wrong in both ways in the CI: missing for some signals from `kill`,
+and there for some Ctrl-C. So buildq does not use it. TERM and the USR signals never
+come from the terminal and are passed on at once. INT, QUIT and HUP can, if buildq is
+in the foreground of a terminal. Then the front tells the keeper what it got. If both
+got the signal, it was the terminal, and the command has it already. If the front says
+nothing, the keeper asks it, and the front reads all its signals before it answers. So
+a slow machine cannot lead to a wrong result. If only one of the two has the signal, it
+was `kill`, and the keeper passes it on after 0.2 s.
+
+**Pressure.** macOS has no number for the time that is lost. It has a level for
+the memory: normal, warning or critical. The brake is on while it is critical. It
+does not wait for "normal", as the low mark on Linux would suggest: a machine with
+little memory can stay at "warning" for hours, and a build would have one thread
+all that time. While there is a warning, and for 60 s after the brake was on, no
+build goes above the limit for one build. For the disk there is nothing.
+buildq does not make up a number for it.
+
+**Nothing left over.** A process that loses its parent goes to launchd, and nothing
+tells later where it came from. There is also no signal for a child when its
+parent dies. So front and keeper each have a thread that keeps a list of all
+processes of the build: kqueue reports each fork and each end of a process that is
+in the list, and the thread then adds the new children. With that list
+
+- the front ends the whole build when the keeper is killed,
+- the keeper ends it when the front is killed or the build is interrupted.
+
+Weaker than on Linux are two cases. When both are killed in the same moment, nobody
+is left, and the command runs on outside the pool. And a process that starts
+another one and ends before the thread has looked can hide it.
+
+**The start of a command** needs no helper, because there is no systemd-run between.
+
+**make.** The `make` of macOS is version 3.81. It does not know `--jobserver-auth`.
+With `makeflags = on` it reports no error. It takes only the `-j` from the variable
+and starts that many steps, outside the pool (there is a test for it). `makeflags`
+is off by default.
+
+## 11. Windows
+
+`src/sys/windows.rs` has all of it. Three things are simpler than on unix, and two
+are weaker.
+
+**Locks.** `LockFileEx` locks single bytes for one handle, and Windows frees them when
+the process is gone. It has no question "is this locked?". So buildq takes a shared
+lock for a moment to find out. Two that ask do not disturb each other. Somebody who
+wants the lock in that moment tries again. The same handle can lock its own byte
+twice, and the first unlock would then free the wrong one, so buildq remembers its
+own bytes and never asks about those.
+
+**The job server** is a semaphore with a name. cargo, rustc and GNU make for Windows
+know that form of `--jobserver-auth`. Each build has a new name, because a server from
+an old build can still have the old one open. The file `semaphore-<place>` tells the
+name to `--status`.
+
+**One process.** buildq puts itself into a job object before it starts the command.
+Everything that is started after that is in the job from its first moment. Windows
+ends all of it when the last handle of the job is closed, so also after "End task".
+There is no front and no keeper. When a build ends by itself, buildq takes that rule
+off, and a server that it started can stay. The job also has the memory limit and the
+processor weight.
+
+**Looking.** Windows tells nobody that a client took a thread from a semaphore, or that
+a lock is free again. buildq looks 20 times each second. A test checks that this
+costs almost no processor time.
+
+**Ctrl-C** goes to all programs of the console. buildq waits for the command to end and
+then ends what is left after 2 s. The console does not know a new program at once.
+A Ctrl-C in the first 0.5 s may not reach the command, so then buildq ends it.
+
+**What killed the command?** Windows has only a number for the end of a program, not a
+signal. So buildq cannot see that the command was killed, and leaves what it had
+started. On unix it ends that too.
+
 ## Not done
 
 - One pool for several users.
 - Limits for test programs in number of threads. The weight is enough for a fair
   share, but many test threads still run at once.
-- Other systems than Linux: the locks, inotify, the parent death signal and
-  scopes all have no direct replacement there.
+- Other systems than Linux, macOS and Windows.

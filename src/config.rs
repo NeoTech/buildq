@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::brake::Limits;
+use crate::sys;
 
 /// Most pool threads that the state file has room for.
 pub const MAX_THREADS: usize = 1024;
@@ -17,8 +18,8 @@ pub struct Config {
     pub pressure: [Option<Limits>; 2],
     /// No new build starts.
     pub paused: bool,
-    /// The folder with the files `io` and `memory`.
-    pub pressure_dir: PathBuf,
+    /// A folder with the files `io` and `memory`, for tests. None: ask the system.
+    pub pressure_dir: Option<PathBuf>,
     /// How many builds run at once. Never more than `threads`.
     pub max_runs: usize,
     /// A new build starts only when this many bytes are available.
@@ -39,8 +40,8 @@ pub struct Config {
     pub top_command: Option<String>,
     /// Show only the lines that begin with this.
     pub top_filter: String,
-    /// The file that is read for memory numbers.
-    pub meminfo: PathBuf,
+    /// A file with memory numbers, for tests. None: ask the system.
+    pub meminfo: Option<PathBuf>,
     /// The config file, if there is a place for one.
     pub file: Option<PathBuf>,
     /// `max_threads_per_run` and `max_runs` as written, before they are fitted.
@@ -84,15 +85,9 @@ pub struct Machine {
 
 impl Machine {
     pub fn here() -> Machine {
-        let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let memory = text
-            .lines()
-            .find_map(|l| l.strip_prefix("MemTotal:"))
-            .and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok())
-            .map_or(0, |k| k.saturating_mul(1024));
         // All processors, also those that this process may not use (taskset):
         // every build must find the same size of the pool.
-        Machine { processors: crate::sys::processors(), memory }
+        Machine { processors: sys::processors(), memory: sys::total_memory().unwrap_or(0) }
     }
 }
 
@@ -149,7 +144,7 @@ impl Config {
             Err(e) => e,
         };
         let (path, text) = Self::read(env).unwrap_or_else(|_| (Self::path(env), String::new()));
-        let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let home = sys::home(env);
         let mut good = String::new();
         for line in text.lines() {
             let with = format!("{good}{line}\n");
@@ -162,22 +157,19 @@ impl Config {
 
     pub fn load(env: Env, machine: &Machine) -> Result<Config, String> {
         let (path, text) = Self::read(env)?;
-        let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        let home = sys::home(env);
         Self::build(&text, path, env, machine, home.as_deref())
     }
 
     fn path(env: Env) -> Option<PathBuf> {
-        let folder = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        folder("BUILDQ_CONFIG").or_else(|| {
-            let base = folder("XDG_CONFIG_HOME").or_else(|| folder("HOME").map(|h| h.join(".config")))?;
-            Some(base.join("buildq").join("config"))
-        })
+        let given = env("BUILDQ_CONFIG").filter(|v| !v.is_empty()).map(PathBuf::from);
+        given.or_else(|| Some(sys::config_home(env)?.join("buildq").join("config")))
     }
 
     fn read(env: Env) -> Result<(Option<PathBuf>, String), String> {
         let given = env("BUILDQ_CONFIG").is_some_and(|v| !v.is_empty());
         let path = Self::path(env);
-        let text = match path.as_ref().map(std::fs::read_to_string) {
+        let text = match path.as_ref().map(|p| sys::patient(|| std::fs::read_to_string(p))) {
             None => String::new(),
             Some(Ok(t)) => t,
             Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound && !given => String::new(),
@@ -197,23 +189,14 @@ impl Config {
         home: Option<&Path>,
     ) -> Result<Config, String> {
         let processors = machine.processors.clamp(1, MAX_THREADS);
-        let uid = crate::sys::uid();
-        let run = PathBuf::from(format!("/run/user/{uid}"));
-        // Do not look at XDG_RUNTIME_DIR: a build started without it (cron, ssh)
-        // must still find the same pool as the others.
-        let dir =
-            if run.is_dir() { run.join("buildq") } else { home.map(|h| h.join(".cache/buildq")).unwrap_or_default() };
-        let log = env("XDG_STATE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.map(|h| h.join(".local/state")))
-            .map(|d| d.join("buildq/runs.log"));
+        let dir = sys::state_folder(home).unwrap_or_default();
+        let log = sys::log_home(env, home).map(|d| d.join("buildq").join("runs.log"));
         let mut c = Config {
             threads: processors,
             per_run: 0,
             pressure: [None; 2],
             paused: false,
-            pressure_dir: PathBuf::from("/proc/pressure"),
+            pressure_dir: None,
             max_runs: 0,
             min_free: machine.memory / 10,
             scope: true,
@@ -226,7 +209,7 @@ impl Config {
             log,
             top_command: None,
             top_filter: String::new(),
-            meminfo: PathBuf::from("/proc/meminfo"),
+            meminfo: None,
             file,
             written: [None; 2],
             notes: Vec::new(),
@@ -258,6 +241,9 @@ impl Config {
                     continue;
                 }
                 c.set(k, v, machine, &mut marks).map_err(|e| format!("{at}: {k}: {e}"))?;
+                if let Some(why) = sys::no_effect(k).filter(|_| v != "off") {
+                    c.notes.push(format!("{at}: {k} does nothing here: {why}"));
+                }
             }
         }
         for ((limits, marks), what) in c.pressure.iter_mut().zip(marks).zip(["disk", "memory"]) {
@@ -287,7 +273,7 @@ impl Config {
         if c.dir.is_relative() {
             c.dir = std::env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?.join(&c.dir);
         }
-        if c.dir.to_string_lossy().contains(char::is_whitespace) {
+        if sys::STATE_PATH_TRAVELS && c.dir.to_string_lossy().contains(char::is_whitespace) {
             // The path travels in CARGO_MAKEFLAGS, which is split at spaces.
             return Err(format!("the state folder must not have a space in its name: {}", c.dir.display()));
         }
@@ -311,7 +297,7 @@ impl Config {
             "memory_pressure_high" => marks[1][0] = percent(v)?,
             "memory_pressure_low" => marks[1][1] = percent(v)?,
             "paused" => self.paused = switch(v)?,
-            "pressure_dir" => self.pressure_dir = PathBuf::from(v),
+            "pressure_dir" => self.pressure_dir = Some(PathBuf::from(v)),
             "max_runs" => self.max_runs = number(v, 1, MAX_THREADS)?,
             "min_free_memory" => self.min_free = size(v, m.memory)?.unwrap_or(0),
             "scope" => self.scope = switch(v)?,
@@ -324,7 +310,7 @@ impl Config {
             "log" => self.log = (v != "off").then(|| PathBuf::from(v)),
             "top_command" => self.top_command = (v != "off").then(|| v.into()),
             "top_filter" => self.top_filter = v.into(),
-            "meminfo" => self.meminfo = PathBuf::from(v),
+            "meminfo" => self.meminfo = Some(PathBuf::from(v)),
             _ => return Err(format!("unknown setting `{key}`")),
         }
         Ok(())
@@ -455,6 +441,6 @@ mod tests {
         assert!(cfg("colour = red", &[]).unwrap().notes[0].contains("line 1: unknown setting `colour`"));
         assert!(cfg("threads", &[]).is_err());
         assert!(cfg("", &[("BUILDQ_THREADS", "0")]).unwrap_err().contains("BUILDQ_THREADS"));
-        assert!(cfg("dir = /a b", &[]).is_err());
+        assert_eq!(cfg("dir = /a b", &[]).is_err(), sys::STATE_PATH_TRAVELS);
     }
 }

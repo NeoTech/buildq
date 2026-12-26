@@ -1,30 +1,20 @@
-//! buildq: run several builds on one Linux machine without letting them fight
-//! for the processor and the memory. See README.md and DESIGN.md.
+//! buildq: run several builds on one machine without letting them fight for the
+//! processor and the memory. See README.md and DESIGN.md.
 
-#[cfg(target_os = "linux")]
 mod brake;
-#[cfg(target_os = "linux")]
 mod config;
-#[cfg(target_os = "linux")]
 mod log;
-#[cfg(all(target_os = "linux", feature = "tui"))]
+#[cfg(feature = "tui")]
 mod panel;
-#[cfg(target_os = "linux")]
 mod pool;
-#[cfg(target_os = "linux")]
 mod run;
-#[cfg(target_os = "linux")]
 mod settings;
-#[cfg(target_os = "linux")]
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 mod snapshot;
-#[cfg(target_os = "linux")]
 mod state;
-#[cfg(target_os = "linux")]
 mod status;
-#[cfg(target_os = "linux")]
 mod sys;
-#[cfg(all(target_os = "linux", feature = "tui"))]
+#[cfg(feature = "tui")]
 mod top;
 
 use std::io::Write;
@@ -34,25 +24,17 @@ fn say(text: &str) {
     let _ = std::io::stderr().write_all(format!("buildq: {text}\n").as_bytes());
 }
 
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    say("this program works on Linux only");
-    std::process::exit(125);
-}
-
-#[cfg(target_os = "linux")]
 fn main() {
     let exit = match cli::start(std::env::args_os().skip(1).collect()) {
         Ok(exit) => exit,
         Err(e) => {
             say(&e);
-            sys::Exit::Code(run::FAILED)
+            sys::Exit::with(run::FAILED)
         }
     };
     sys::end_like(exit)
 }
 
-#[cfg(target_os = "linux")]
 mod cli {
     use std::ffi::OsString;
     use std::io::Write;
@@ -90,8 +72,8 @@ To run a program with the name `top` or `set`: buildq -- top
     }
 
     pub fn start(args: Vec<OsString>) -> Result<sys::Exit, String> {
-        if let Some((_, rest)) = args.split_first().filter(|(a, _)| *a == run::EXEC_ARG) {
-            return Ok(run::exec_helper(rest));
+        if let Some(exit) = sys::helper(&args) {
+            return Ok(exit);
         }
         let ask = parse(args)?;
         if let Ask::Print(text) = ask {
@@ -123,7 +105,7 @@ To run a program with the name `top` or `set`: buildq -- top
 
     fn print(text: &str) -> sys::Exit {
         let ok = std::io::stdout().write_all(text.as_bytes()).is_ok();
-        sys::Exit::Code(i32::from(!ok))
+        sys::Exit::with(i32::from(!ok))
     }
 
     fn parse(args: Vec<OsString>) -> Result<Ask, String> {
