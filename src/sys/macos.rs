@@ -545,49 +545,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A busy build reads a byte again as soon as it has given it back. How often
-    /// does it win against `rivals` of our readers?
-    fn lost_races(name: &str, rivals: usize) -> Vec<usize> {
-        use std::io::{Read, Write};
-        let dir = std::env::temp_dir().join(format!("buildq-{name}-{}", std::process::id()));
-        super::super::private_folder(&dir).unwrap();
-        let lost = (0..60)
-            .map(|slot| {
-                let mut jobs = JobServer::new(&dir, slot).unwrap();
-                let path = jobs.auth().strip_prefix("fifo:").unwrap().to_string();
-                let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let count = turns.clone();
-                assert!(jobs.put());
-                std::thread::spawn(move || {
-                    let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
-                    while pipe.read_exact(&mut [0]).is_ok() {
-                        count.fetch_add(1, Ordering::Relaxed);
-                        std::thread::sleep(Duration::from_millis(2));
-                        pipe.write_all(b"+").unwrap();
-                    }
-                });
-                until("the build is busy", || turns.load(Ordering::Relaxed) > 0);
-                jobs.catch(rivals);
-                std::thread::sleep(Duration::from_millis(1));
-                let before = turns.load(Ordering::Relaxed);
-                until("we get the byte", || jobs.caught() > 0);
-                turns.load(Ordering::Relaxed) - before
-            })
-            .collect();
-        std::fs::remove_dir_all(dir).unwrap();
-        lost
-    }
-
-    #[test]
-    fn a_busy_build_does_not_keep_a_byte_from_us() {
-        use std::io::Write;
-        let [one, four] = [("one", 1), ("four", 4)].map(|(n, r)| lost_races(n, r));
-        // Not captured, so that the log of the CI has the numbers.
-        let text = format!("lost races against 1 reader: {one:?}\nagainst 4 readers: {four:?}\n");
-        std::io::stderr().write_all(text.as_bytes()).unwrap();
-        assert!(four.iter().all(|n| *n <= 10), "{four:?}");
-    }
-
     #[test]
     fn a_thread_that_blocks_a_signal_does_not_block_it_for_the_others() {
         let blocked = || mask_change(libc::SIG_BLOCK, &[]) >> libc::SIGUSR2 & 1 == 1;

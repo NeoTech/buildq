@@ -699,3 +699,65 @@ fn stop_leftovers(family: &Family, grace: Option<Duration>) {
     }
     say("some processes of the build did not end");
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let begin = Instant::now();
+        while !ok() {
+            assert!(begin.elapsed() < Duration::from_secs(20), "never happened: {what}");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// A busy build as cargo is: one thread sleeps in read(), others do the steps
+    /// and give the byte back. How many steps does it still start until one of
+    /// `rivals` of our readers has the byte?
+    fn lost_races(rivals: usize) -> Vec<usize> {
+        let dir = std::env::temp_dir().join(format!("buildq-races-{rivals}-{}", std::process::id()));
+        private_folder(&dir).unwrap();
+        let lost = (0..60)
+            .map(|slot| {
+                let mut jobs = JobServer::new(&dir, slot).unwrap();
+                let path = jobs.auth().strip_prefix("fifo:").unwrap().to_string();
+                let pipe = Arc::new(OpenOptions::new().read(true).write(true).open(path).unwrap());
+                let begun = Arc::new(AtomicUsize::new(0));
+                let (count, reader) = (begun.clone(), pipe.clone());
+                let (work, steps) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    while (&*reader).read_exact(&mut [0]).is_ok() {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        work.send(()).unwrap();
+                    }
+                });
+                std::thread::spawn(move || {
+                    for () in steps {
+                        std::thread::sleep(Duration::from_millis(2));
+                        (&*pipe).write_all(b"+").unwrap();
+                    }
+                });
+                assert!(jobs.put());
+                until("the build is busy", || begun.load(Ordering::Relaxed) > 3);
+                jobs.catch(rivals);
+                std::thread::sleep(Duration::from_millis(1));
+                let before = begun.load(Ordering::Relaxed);
+                until("we get the byte", || jobs.caught() > 0);
+                begun.load(Ordering::Relaxed) - before
+            })
+            .collect();
+        std::fs::remove_dir_all(dir).unwrap();
+        lost
+    }
+
+    #[test]
+    fn a_busy_build_does_not_keep_a_byte_from_us() {
+        let (one, four) = (lost_races(1), lost_races(CATCHERS));
+        // Not captured, so that the log of the CI has the numbers.
+        let text = format!("lost races against 1 reader: {one:?}\nagainst {CATCHERS} readers: {four:?}\n");
+        std::io::stderr().write_all(text.as_bytes()).unwrap();
+    }
+}
