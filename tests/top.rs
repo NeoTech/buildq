@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 mod system;
@@ -47,7 +47,10 @@ struct Term {
 impl Drop for Term {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        while matches!(self.child.try_wait(), Ok(None)) {
+            self.read();
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -100,6 +103,19 @@ impl Term {
         }
     }
 
+    /// Reads the screen meanwhile: macOS lets the program end only then.
+    fn end(&mut self) -> ExitStatus {
+        let begin = Instant::now();
+        loop {
+            self.read();
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s;
+            }
+            assert!(begin.elapsed() < Duration::from_secs(60), "it still runs: {:?}", self.seen);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn until(&mut self, text: &str) {
         let begin = Instant::now();
         while !self.seen.contains(text) {
@@ -129,7 +145,7 @@ fn every_way_out_restores_the_terminal() {
         }
         t.until(LEAVE);
         t.until(CURSOR);
-        let s = system::end_of(&mut t.child);
+        let s = t.end();
         let want = match way {
             "TERM" => Some(libc::SIGTERM),
             "HUP" => Some(libc::SIGHUP),
@@ -165,7 +181,7 @@ fn a_panic_restores_the_terminal_and_can_be_read() {
     t.until("a test asked for this");
     let (leave, message) = (t.seen.find(LEAVE), t.seen.find("a test asked for this"));
     assert!(leave.is_some() && leave < message, "{:?}", t.seen);
-    assert_eq!(system::end_of(&mut t.child).code(), Some(101));
+    assert_eq!(t.end().code(), Some(101));
     t.until(CURSOR);
     assert_eq!(settings(&t.side), before);
 }
@@ -183,7 +199,7 @@ fn it_draws_again_after_a_new_size_and_a_hanging_command_does_not_stop_it() {
     t.until("\x1b[40;");
     t.screen.write_all(b"q").unwrap();
     t.until(LEAVE);
-    assert!(system::end_of(&mut t.child).success());
+    assert!(t.end().success());
 }
 
 #[test]

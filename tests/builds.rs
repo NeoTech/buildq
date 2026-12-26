@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -576,8 +576,9 @@ fn ctrl_c_on_a_terminal() {
     }
     let mut k = Kill(c.spawn().unwrap());
     drop(c);
-    let fd = term.as_raw_fd();
-    unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+    // Somebody must read the screen: macOS lets the program end only then.
+    let mut screen = term.try_clone().unwrap();
+    std::thread::spawn(move || while matches!(screen.read(&mut [0; 4096]), Ok(n) if n > 0) {});
     term.write_all(b"hello\n").unwrap();
     until("the command read from the terminal", || lab.has("up"));
     term.write_all(b"\x03").unwrap();
@@ -587,7 +588,6 @@ fn ctrl_c_on_a_terminal() {
     assert!(k.0.try_wait().unwrap().is_none());
     term.write_all(b"\x03").unwrap();
     assert_eq!(end_of(&mut k.0).code(), Some(3));
-    let _ = term.read(&mut [0; 4096]);
 }
 
 #[test]
@@ -706,7 +706,8 @@ fn a_faulty_file_changes_nothing_for_a_running_build() {
     let lab = Lab::new("faulty");
     let _a = endless(&lab, "a", "4");
     until("a uses all", || lab.peak(None) == 4);
-    config(&lab, "threads = many\n");
+    // `set` below must also work on a machine with two processors.
+    config(&lab, "max_runs = 2\nthreads = many\n");
     lab.until_status("keeps old settings");
     let status = lab.status();
     assert!(status.contains("MISTAKE  in the config file") && status.contains("`many`"), "{status}");
@@ -716,7 +717,7 @@ fn a_faulty_file_changes_nothing_for_a_running_build() {
     let out = lab.run(&["set", "max_runs", "1"]);
     assert_eq!(out.status.code(), Some(125));
     // It can repair the line.
-    assert!(lab.run(&["set", "threads", "4"]).status.success());
+    assert!(lab.run(&["set", "threads", "2"]).status.success());
     until("all is well", || !lab.status().contains("MISTAKE") && !lab.status().contains("old settings"));
 }
 
