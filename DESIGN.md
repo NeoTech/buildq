@@ -277,6 +277,9 @@ at the start, and stops with a message if the file system refuses it.
 **The pipe.** On macOS a named pipe has two ends inside, also for one descriptor that
 reads and writes. The number of unread bytes is right only for a descriptor that
 can do nothing but read, so buildq has one for that question.
+Linux gives a byte that comes back to the reader that has waited longest. macOS
+wakes all of them. So when a busy build must give up a thread, it starts at most one
+more step on Linux, and on macOS about one on average, but sometimes up to ten.
 
 **inotify.** kqueue reports writes of the state file. For the job server it reports
 that there is new room in the pipe, which happens each time that a client reads a

@@ -755,9 +755,9 @@ mod tests {
 
     #[test]
     fn a_busy_build_does_not_keep_a_byte_from_us() {
-        let (one, four) = (lost_races(1), lost_races(CATCHERS));
-        // Not captured, so that the log of the CI has the numbers.
-        let text = format!("lost races against 1 reader: {one:?}\nagainst {CATCHERS} readers: {four:?}\n");
-        std::io::stderr().write_all(text.as_bytes()).unwrap();
+        // Linux serves the readers in their order, so it is at most one step.
+        // macOS wakes all of them: one step on average, and seldom up to ten.
+        let lost = lost_races(CATCHERS);
+        assert!(lost.iter().sum::<usize>() <= 4 * lost.len(), "{lost:?}");
     }
 }

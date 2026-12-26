@@ -236,6 +236,7 @@ Everything above works the same, with these differences:
 | Processor weight and memory limit for one build | with systemd | none. `scope`, `cpu_weight`, `memory_high`, `memory_max` and `swap_max` do nothing |
 | Free memory | `MemAvailable` of the kernel | free pages, file pages and pages that a program marked as not needed |
 | A build that is killed with `kill -9` | its threads are free at once | its threads are free at once; the others notice it within 0.25 s |
+| A busy build must give up a thread | after at most one more step | after about one more step, sometimes up to ten |
 | Both buildq processes of a build killed in the same moment | the command ends | the command runs on, outside the pool |
 | `make` of the system | GNU make 4.4 or later can share the pool | version 3.81, which cannot. With `makeflags = on` it starts as many steps as `threads`, outside the pool, so leave that off |
 | Shared state | `/run/user/<your id>/buildq` | `~/.cache/buildq` |

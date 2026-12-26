@@ -104,6 +104,19 @@ impl Lab {
         most
     }
 
+    /// Wait until ten steps in a row had at most `peak` at once.
+    ///
+    /// The status alone is not enough: it does not count a thread that lies in the
+    /// pipe between two steps. A busy build may take that one again a few times
+    /// before buildq gets it. After this, the build must stay at `peak`.
+    fn comes_down_to(&self, peak: i32) {
+        let count = || self.read("log").matches('+').count();
+        until(&format!("at most {peak} at once"), || {
+            let begun = count();
+            self.peak_from_here(|| until("more steps", || count() >= begun + 10)) <= peak
+        });
+    }
+
     fn set(mut self, k: &str, v: impl ToString) -> Lab {
         self.env.push((k.into(), v.to_string()));
         self
@@ -286,6 +299,7 @@ fn a_lone_build_gives_way_when_a_second_one_comes() {
     let _b = lab.sh("exec sleep 600");
     lab.until_status("running  2");
     lab.until_status("threads  3 of 4");
+    lab.comes_down_to(2);
     let begun = lab.read("log").matches('+').count();
     let peak = lab.peak_from_here(|| until("more steps", || lab.read("log").matches('+').count() > begun + 20));
     assert!(peak <= 2, "{peak}");
@@ -307,6 +321,7 @@ fn pressure_brakes_a_running_build_and_lets_it_go_again() {
         lab.pressure(what, 60.0);
         lab.until_status("brake ON");
         lab.until_status("threads  1 of 4");
+        lab.comes_down_to(1);
         // It goes on, with its own one thread, also between the two marks.
         assert_eq!(lab.peak_from_here(|| steps(10)), 1);
         lab.pressure(what, 10.0);
@@ -655,9 +670,7 @@ fn the_pool_gets_smaller_and_larger_under_two_builds() {
     for _ in 0..2 {
         config(&lab, "threads = 2\nmax_threads_per_run = 2\n");
         settled(&lab, "threads  2 of 2");
-        // A thread that is offered but not used is not counted there; it goes
-        // back a few steps later.
-        more_steps(&lab, "a", 10);
+        lab.comes_down_to(2);
         // Both go on, each with its one thread.
         let peak = lab.peak_from_here(|| {
             more_steps(&lab, "a", 8);
@@ -683,6 +696,7 @@ fn a_pool_smaller_than_the_number_of_builds_leaves_each_its_thread() {
     until("the pool is full", || lab.status().contains("threads  4 of 4"));
     config(&lab, "threads = 1\n");
     settled(&lab, "threads  2 of 1");
+    lab.comes_down_to(2);
     assert_eq!(
         lab.peak_from_here(|| {
             more_steps(&lab, "a", 8);
