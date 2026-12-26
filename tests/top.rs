@@ -1,5 +1,5 @@
 //! `buildq top` in a real (pseudo) terminal, and `top --once`.
-#![cfg(all(target_os = "linux", feature = "tui"))]
+#![cfg(feature = "tui")]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::fs;
@@ -10,6 +10,8 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+mod system;
 
 fn lab(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -49,7 +51,9 @@ impl Drop for Term {
     }
 }
 
-fn settings(f: &fs::File) -> (u32, u32, u32, u32) {
+type Settings = (libc::tcflag_t, libc::tcflag_t, libc::tcflag_t, libc::tcflag_t);
+
+fn settings(f: &fs::File) -> Settings {
     unsafe {
         let mut t: libc::termios = std::mem::zeroed();
         assert_eq!(libc::tcgetattr(f.as_raw_fd(), &mut t), 0);
@@ -58,7 +62,7 @@ fn settings(f: &fs::File) -> (u32, u32, u32, u32) {
 }
 
 impl Term {
-    fn open(dir: &Path, panic: bool) -> (Term, (u32, u32, u32, u32)) {
+    fn open(dir: &Path, panic: bool) -> (Term, Settings) {
         let (mut a, mut b) = (0, 0);
         let null = std::ptr::null_mut();
         let size = libc::winsize { ws_row: 15, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
@@ -77,7 +81,7 @@ impl Term {
         unsafe {
             c.pre_exec(|| {
                 libc::setsid();
-                libc::ioctl(0, libc::TIOCSCTTY, 0);
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
                 Ok(())
             });
         }
@@ -245,8 +249,15 @@ fn once_shows_builds_and_changes_nothing() {
 
     let start = |key: &str| {
         // The sleeper has the name of a linker.
-        fs::write(dir.join("ld"), "#!/bin/sh\nsleep 600\nexit 0\n").unwrap();
-        fs::set_permissions(dir.join("ld"), fs::Permissions::from_mode(0o755)).unwrap();
+        if cfg!(target_os = "macos") {
+            // There, a script has the name of its shell.
+            if !dir.join("ld").exists() {
+                fs::copy(system::stand_in(), dir.join("ld")).unwrap();
+            }
+        } else {
+            fs::write(dir.join("ld"), "#!/bin/sh\nsleep 600\nexit 0\n").unwrap();
+            fs::set_permissions(dir.join("ld"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let text = "./ld \x1b[31m; exit 0";
         buildq(&dir, &["--key", key, "sh", "-c", text]).stderr(Stdio::null()).spawn().unwrap()
     };

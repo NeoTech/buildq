@@ -3,7 +3,6 @@
 //! The tests do not measure time. The stand-in builds write `+` and `-` lines
 //! to one log, so the order of the lines shows how many steps ran at once. A
 //! step that must see others beside it waits for them (and gives up late).
-#![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::fs;
@@ -14,6 +13,9 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+mod system;
+use system::{alive, child_of, open_files, server, ticks};
 
 const LATE: Duration = Duration::from_secs(60);
 
@@ -67,7 +69,12 @@ impl Lab {
         fs::create_dir_all(dir.join("pressure")).unwrap();
         fs::write(dir.join("log"), "").unwrap();
         let lab = Lab { dir, env: Vec::new() };
-        lab.script("steps.sh", STEPS);
+        if cfg!(target_os = "macos") {
+            // Its bash is too old for STEPS.
+            lab.script("steps.sh", &format!("#!/bin/sh\nexec '{}' steps \"$@\"\n", system::stand_in().display()));
+        } else {
+            lab.script("steps.sh", STEPS);
+        }
         lab.pressure("io", 0.0);
         lab.pressure("memory", 0.0);
         lab
@@ -200,18 +207,8 @@ fn ok(k: &mut Kill) {
     assert!(s.success(), "{s}");
 }
 
-fn alive(pid: i32) -> bool {
-    let s = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    s.rsplit(") ").next().is_some_and(|s| !s.is_empty() && !s.starts_with('Z'))
-}
-
 fn signal(pid: u32, sig: i32) {
     assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
-}
-
-fn child_of(pid: u32) -> u32 {
-    let s = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
-    s.split_whitespace().next().expect("a child").parse().unwrap()
 }
 
 // ---- the pool ------------------------------------------------------------------
@@ -371,11 +368,7 @@ fn buildq_itself_sleeps_while_nothing_changes() {
     lab.until_status("running  1");
     let wait = lab.sh("true");
     lab.until_status("waiting  1");
-    let ticks = |k: &Kill| {
-        let s = fs::read_to_string(format!("/proc/{}/stat", child_of(k.0.id()))).unwrap();
-        let f: Vec<u64> = s.rsplit(") ").next().unwrap().split(' ').filter_map(|v| v.parse().ok()).collect();
-        f[10] + f[11]
-    };
+    let ticks = |k: &Kill| ticks(child_of(k.0.id()));
     let before = [ticks(&run), ticks(&wait)];
     std::thread::sleep(Duration::from_secs(2));
     // A busy loop would use up to 200 ticks (one tick is 10 ms).
@@ -476,6 +469,7 @@ fn exit_code_streams_and_arguments_pass_through() {
 }
 
 /// Only where systemd gives the user the memory limit; elsewhere buildq says so.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_build_that_takes_too_much_memory_is_ended() {
     let lab = Lab::new("too-much")
@@ -490,6 +484,8 @@ fn a_build_that_takes_too_much_memory_is_ended() {
     lab.until_status("threads  0 of 4");
 }
 
+/// macOS has no systemd and no scopes; see the next test.
+#[cfg(target_os = "linux")]
 #[test]
 fn without_systemd_it_says_one_line_and_runs() {
     let lab = Lab::new("nosystemd").set("XDG_RUNTIME_DIR", "/nowhere").set("DBUS_SESSION_BUS_ADDRESS", "x");
@@ -498,6 +494,40 @@ fn without_systemd_it_says_one_line_and_runs() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert_eq!(err.lines().count(), 1, "{err}");
     assert!(err.contains("no processor weight and memory limit"), "{err}");
+}
+
+/// Linux measures the pressure on the disk and has scopes.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_setting_that_does_nothing_here_says_so() {
+    let lab = Lab::new("no-effect").set("BUILDQ_MEMORY_MAX", "50M");
+    let out = lab.run(&["echo", "hi"]);
+    assert_eq!(out.stdout, b"hi\n");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.lines().count() == 1 && err.contains("memory_max does nothing here"), "{err}");
+    let out = String::from_utf8(lab.run(&["set", "disk_pressure_high", "30"]).stdout).unwrap();
+    assert!(out.contains("does nothing here"), "{out}");
+    let out = String::from_utf8(lab.run(&["set"]).stdout).unwrap();
+    assert!(out.contains("macOS does not measure disk pressure"), "{out}");
+    // With the numbers of the system: a level for the memory, nothing for the disk.
+    let out = lab.cmd(&["--status"]).env_remove("BUILDQ_PRESSURE_DIR").output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("disk not measured on this system, memory "), "{out}");
+    assert!(out.contains("on while the memory level is critical") && !out.contains('%'), "{out}");
+}
+
+/// Its version is 3.81, which knows no `--jobserver-auth`.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_make_of_macos_runs_but_does_not_share_the_pool() {
+    for (makeflags, peak) in [("off", 1), ("on", 4)] {
+        let lab = Lab::new(&format!("make-{makeflags}")).set("BUILDQ_MAKEFLAGS", makeflags);
+        let rule = "\t@echo + m $$$$ >>$(DIR)/log; sleep 1; echo - m $$$$ >>$(DIR)/log\n";
+        fs::write(lab.dir.join("Makefile"), format!("all: a b c d e f\na b c d e f:\n{rule}")).unwrap();
+        let out = lab.run(&["/usr/bin/make", "-C", &lab.dir.display().to_string()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!((out.status.code(), &*err, lab.peak(None)), (Some(0), "", peak), "makeflags = {makeflags}");
+    }
 }
 
 #[test]
@@ -540,7 +570,7 @@ fn ctrl_c_on_a_terminal() {
     unsafe {
         c.pre_exec(|| {
             libc::setsid();
-            libc::ioctl(0, libc::TIOCSCTTY, 0);
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
             Ok(())
         });
     }
@@ -563,15 +593,11 @@ fn ctrl_c_on_a_terminal() {
 #[test]
 fn a_server_that_the_command_starts_holds_no_lock() {
     let lab = Lab::new("server");
-    let text = "setsid sleep 600 >/dev/null 2>&1 & echo $! >$DIR/pid; sleep 0.2";
-    ok(&mut lab.sh(text));
+    let text = format!("{} >/dev/null 2>&1 & echo $! >$DIR/pid; sleep 0.2", server());
+    ok(&mut lab.sh(&text));
     let server: i32 = lab.read("pid").trim().parse().unwrap();
     assert!(alive(server), "a server may stay");
-    let open: Vec<_> = fs::read_dir(format!("/proc/{server}/fd"))
-        .unwrap()
-        .filter_map(|e| fs::read_link(e.unwrap().path()).ok())
-        .filter(|p| p.starts_with(lab.dir.join("state")))
-        .collect();
+    let open = open_files(server, &lab.dir.join("state"));
     let status = lab.status();
     signal(server as u32, libc::SIGKILL);
     assert_eq!(open, Vec::<PathBuf>::new());
