@@ -75,7 +75,8 @@ impl Term {
         for f in [&screen, &side] {
             unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
         }
-        let before = settings(&side);
+        // Through our side: macOS closes the other one with the session.
+        let before = settings(&screen);
         let mut c = buildq(dir, &["top"]);
         if panic {
             c.env("BUILDQ_TEST_PANIC", "1");
@@ -116,6 +117,15 @@ impl Term {
         }
     }
 
+    /// Read for so many milliseconds.
+    fn rest(&mut self, ms: u64) {
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_millis(ms) {
+            self.read();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn until(&mut self, text: &str) {
         let begin = Instant::now();
         while !self.seen.contains(text) {
@@ -137,7 +147,7 @@ fn every_way_out_restores_the_terminal() {
         let (mut t, before) = Term::open(&dir, false);
         t.until(ENTER);
         t.until("Running");
-        assert_ne!(settings(&t.side), before);
+        assert_ne!(settings(&t.screen), before);
         match way {
             "TERM" => drop(unsafe { libc::kill(t.child.id() as i32, libc::SIGTERM) }),
             "HUP" => drop(unsafe { libc::kill(t.child.id() as i32, libc::SIGHUP) }),
@@ -152,7 +162,7 @@ fn every_way_out_restores_the_terminal() {
             _ => None,
         };
         assert_eq!((s.signal(), s.success()), (want, want.is_none()));
-        assert_eq!(settings(&t.side), before, "{way:?}");
+        assert_eq!(settings(&t.screen), before, "{way:?}");
     }
 }
 
@@ -183,7 +193,7 @@ fn a_panic_restores_the_terminal_and_can_be_read() {
     assert!(leave.is_some() && leave < message, "{:?}", t.seen);
     assert_eq!(t.end().code(), Some(101));
     t.until(CURSOR);
-    assert_eq!(settings(&t.side), before);
+    assert_eq!(settings(&t.screen), before);
 }
 
 #[test]
@@ -208,11 +218,12 @@ fn only_the_settings_and_the_pause_write_the_file() {
     let text = "# mine\nthreads = 2\nmin_free_memory = off\n";
     fs::write(dir.join("config"), text).unwrap();
     let now = || fs::read_to_string(dir.join("config")).unwrap();
-    let until = |want: &str| {
+    // The terminal of macOS holds little, so the screen must be read all the time.
+    let until = |t: &mut Term, want: &str| {
         let begin = Instant::now();
         while now() != want {
-            assert!(begin.elapsed() < Duration::from_secs(60), "{}", now());
-            std::thread::sleep(Duration::from_millis(10));
+            assert!(begin.elapsed() < Duration::from_secs(60), "{}\n{:?}", now(), t.seen);
+            t.rest(10);
         }
     };
     let (mut t, _) = Term::open(&dir, false);
@@ -224,23 +235,23 @@ fn only_the_settings_and_the_pause_write_the_file() {
     t.screen.write_all(b"s1").unwrap();
     t.until("takes effect for");
     t.screen.write_all(b"\x1b").unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    t.rest(300);
     // A pause that is not confirmed.
     t.screen.write_all(b"p").unwrap();
     t.until("y = yes");
     t.screen.write_all(b"n").unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    t.rest(300);
     assert_eq!(now(), text);
     // threads: one down with the arrow.
     t.screen.write_all(b"s\x1b[D\r").unwrap();
-    until("# mine\nthreads = 1\nmin_free_memory = off\n");
+    until(&mut t, "# mine\nthreads = 1\nmin_free_memory = off\n");
     t.until("saved");
     assert_eq!(fs::read_to_string(dir.join("config.bak")).unwrap(), text);
     t.screen.write_all(b"py").unwrap();
-    until("# mine\nthreads = 1\nmin_free_memory = off\npaused = on\n");
+    until(&mut t, "# mine\nthreads = 1\nmin_free_memory = off\npaused = on\n");
     t.until("PAUSED");
     t.screen.write_all(b"p").unwrap();
-    until("# mine\nthreads = 1\nmin_free_memory = off\npaused = off\n");
+    until(&mut t, "# mine\nthreads = 1\nmin_free_memory = off\npaused = off\n");
     t.screen.write_all(b"q").unwrap();
     t.until(LEAVE);
 }
