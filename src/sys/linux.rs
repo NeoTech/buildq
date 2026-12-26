@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::unix::{c_path, check, code_for, kill, mask_change, pipe, poll, reap, FORWARD};
+use super::unix::{c_path, check, code_for, kill, mask_change, pipe, poll, reap, Sender, FORWARD};
 use super::{Bounds, Exit, JobServer, Process, Wake};
 use crate::brake::{self, Pressure};
 use crate::run::{gib, FAILED};
@@ -160,9 +160,7 @@ pub(super) fn wait_for_hangup(fd: RawFd) {
 
 pub(super) struct Signal {
     pub number: i32,
-    /// Sent by a process with kill(); false for Ctrl-C and the like, which the
-    /// terminal sends to the whole foreground group by itself.
-    pub from_process: bool,
+    pub from: Sender,
 }
 
 pub(super) struct Signals {
@@ -204,7 +202,10 @@ impl Signals {
             let mut i: libc::signalfd_siginfo = std::mem::zeroed();
             let size = std::mem::size_of_val(&i);
             let n = libc::read(self.fd.as_raw_fd(), (&raw mut i).cast(), size);
-            (n == size as isize).then_some(Signal { number: i.ssi_signo as i32, from_process: i.ssi_code <= 0 })
+            (n == size as isize).then_some(Signal {
+                number: i.ssi_signo as i32,
+                from: if i.ssi_code <= 0 { Sender::Process } else { Sender::Terminal },
+            })
         }
     }
 

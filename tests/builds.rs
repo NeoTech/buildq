@@ -578,10 +578,8 @@ fn ctrl_c_on_a_terminal() {
     let null = std::ptr::null_mut();
     assert_eq!(unsafe { libc::openpty(&mut a, &mut b, null, null.cast(), null.cast()) }, 0);
     let (mut term, side) = unsafe { (fs::File::from_raw_fd(a), fs::File::from_raw_fd(b)) };
-    let text = "trap 'echo x >>$DIR/ints; [ $(wc -l <$DIR/ints) -lt 2 ] || exit 3' INT
-        [ -t 0 ] && read -r line && [ \"$line\" = hello ] && touch $DIR/up
-        n=0; while [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done";
-    let mut c = lab.cmd(&["bash", "-c", text]);
+    // Not a trap of the shell: bash 3.2 of macOS does not count each Ctrl-C.
+    let mut c = lab.cmd(&[&system::stand_in().display().to_string(), "ints", "13", "3"]);
     c.stdin(side.try_clone().unwrap()).stdout(side.try_clone().unwrap()).stderr(side);
     unsafe {
         c.pre_exec(|| {
@@ -601,8 +599,17 @@ fn ctrl_c_on_a_terminal() {
     until("the command saw Ctrl-C", || !lab.read("ints").is_empty());
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(lab.read("ints"), "x\n", "one Ctrl-C arrives once");
+    for n in 2..=12 {
+        term.write_all(b"\x03").unwrap();
+        until("the next one", || lab.read("ints").lines().count() >= n);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Longer than buildq waits to see who sent it.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(lab.read("ints").lines().count(), 12, "each Ctrl-C arrives once");
     assert!(k.0.try_wait().unwrap().is_none());
-    term.write_all(b"\x03").unwrap();
+    // The terminal did not send this one, so only buildq can pass it on.
+    signal(k.0.id(), libc::SIGINT);
     assert_eq!(end_of(&mut k.0).code(), Some(3));
 }
 
