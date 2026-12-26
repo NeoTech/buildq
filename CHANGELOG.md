@@ -2,6 +2,8 @@
 
 ## Not released
 
+- A brake for a hot drive (Linux): `disk_temp_high`, `disk_temp_low`. Above the high
+  value, builds get no new threads and no second build starts.
 - macOS, on Apple Silicon and Intel. README.md says what is different there.
 - Windows. README.md says what is different there.
 - `buildq top` ends when its terminal is gone. It stayed, and used a whole

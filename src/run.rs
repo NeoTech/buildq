@@ -145,6 +145,7 @@ fn wait_for_turn(
         }
         let cfg = &live.cfg;
         pool.drain_events();
+        pool.look_at_heat();
         let mut only_thread = false;
         let why = match shared.lock().map_err(|e| format!("lock: {e}"))? {
             None => (NO_LOCK, FROZEN.to_string()),
@@ -155,6 +156,8 @@ fn wait_for_turn(
                 let young = running.iter().filter(|(_, r)| now.saturating_sub(r.since) < YOUNG_MS).count();
                 let need = cfg.min_free.saturating_mul(1 + young as u64);
                 let order = blocked_by_order(pool.record(), &others, &sys::is_stopped);
+                // One build always runs, or nothing would ever go on.
+                let hot = pool.too_hot().filter(|_| !running.is_empty());
                 match order {
                     _ if cfg.paused => (7, PAUSED.into()),
                     Some(Blocked::Key(s)) => {
@@ -163,6 +166,10 @@ fn wait_for_turn(
                     Some(Blocked::Behind(s, n)) => (3, format!("{n} ahead in the queue, next is {}", name(s))),
                     None if running.len() >= cfg.max_runs => {
                         (4, format!("running builds: {}, limit {}", running.len(), cfg.max_runs))
+                    }
+                    None if hot.is_some() => {
+                        let (why, until) = hot.unwrap_or_default();
+                        (8, format!("{why}: a new build waits until it is {until}"))
                     }
                     None => match available_memory(cfg) {
                         Some(free) if free < need => {
@@ -209,7 +216,7 @@ fn run_command(live: &mut Live, job: &Job, pool: &mut Pool, slot: usize, guard: 
     }
 
     let mut wait = 0;
-    let mut told_brake = false;
+    let (mut told_brake, mut told_heat) = (false, false);
     loop {
         guard.wait(pool.wakes(), wait);
         if let Some(exit) = guard.attend() {
@@ -223,6 +230,10 @@ fn run_command(live: &mut Live, job: &Job, pool: &mut Pool, slot: usize, guard: 
         if pool.record().braked && !told_brake {
             told_brake = true;
             say("the disk or the memory is overloaded; no new threads for this build until that ends");
+        }
+        if let Some((why, until)) = pool.too_hot().filter(|_| !told_heat) {
+            told_heat = true;
+            say(&format!("{why}: no new threads for this build until it is {until}"));
         }
     }
 }

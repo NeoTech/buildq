@@ -16,10 +16,14 @@ pub struct Config {
     pub per_run: usize,
     /// For the disk and for the memory. None: no brake for it.
     pub pressure: [Option<Limits>; 2],
+    /// Degrees Celsius of the hottest drive. None: no brake for it.
+    pub disk_temp: Option<Limits>,
     /// No new build starts.
     pub paused: bool,
     /// A folder with the files `io` and `memory`, for tests. None: ask the system.
     pub pressure_dir: Option<PathBuf>,
+    /// A folder with sensors, for tests. None: ask the system.
+    pub sensor_dir: Option<PathBuf>,
     /// How many builds run at once. Never more than `threads`.
     pub max_runs: usize,
     /// A new build starts only when this many bytes are available.
@@ -60,8 +64,11 @@ const KEYS: &[(&str, &str)] = &[
     ("disk_pressure_low", "BUILDQ_DISK_PRESSURE_LOW"),
     ("memory_pressure_high", "BUILDQ_MEMORY_PRESSURE_HIGH"),
     ("memory_pressure_low", "BUILDQ_MEMORY_PRESSURE_LOW"),
+    ("disk_temp_high", "BUILDQ_DISK_TEMP_HIGH"),
+    ("disk_temp_low", "BUILDQ_DISK_TEMP_LOW"),
     ("paused", "BUILDQ_PAUSED"),
     ("pressure_dir", "BUILDQ_PRESSURE_DIR"),
+    ("sensor_dir", "BUILDQ_SENSOR_DIR"),
     ("max_runs", "BUILDQ_MAX_RUNS"),
     ("min_free_memory", "BUILDQ_MIN_FREE_MEMORY"),
     ("scope", "BUILDQ_SCOPE"),
@@ -132,8 +139,15 @@ pub fn split_line(line: &str) -> Option<Result<(&str, &str), String>> {
     })
 }
 
-/// High and low, for the disk and for the memory; None is `off`.
-type Marks = [[Option<f64>; 2]; 2];
+/// What `disk_temp_high` and `disk_temp_low` may be, in degrees Celsius.
+pub const TEMPERATURES: std::ops::RangeInclusive<f64> = 20.0..=110.0;
+
+/// High and low, for the pressure of the disk and of the memory, and for the
+/// temperature; None is `off`.
+struct Marks {
+    pressure: [[Option<f64>; 2]; 2],
+    heat: [Option<f64>; 2],
+}
 
 impl Config {
     /// For a view, which must also work when the file has a mistake: leaves the
@@ -195,8 +209,10 @@ impl Config {
             threads: processors,
             per_run: 0,
             pressure: [None; 2],
+            disk_temp: None,
             paused: false,
             pressure_dir: None,
+            sensor_dir: None,
             max_runs: 0,
             min_free: machine.memory / 10,
             scope: true,
@@ -230,7 +246,7 @@ impl Config {
             })
             .collect();
         let vars = vars.iter().map(|(at, (k, v))| (at.clone(), (*k, v.as_str()))).collect();
-        let mut marks: Marks = [[Some(20.0), Some(5.0)]; 2];
+        let mut marks = Marks { pressure: [[Some(20.0), Some(5.0)]; 2], heat: [Some(75.0), Some(68.0)] };
         for source in [lines, vars] {
             // The names for both kinds of pressure first: the exact ones win.
             let (both, rest): (Vec<_>, Vec<_>) =
@@ -246,7 +262,7 @@ impl Config {
                 }
             }
         }
-        for ((limits, marks), what) in c.pressure.iter_mut().zip(marks).zip(["disk", "memory"]) {
+        for ((limits, marks), what) in c.pressure.iter_mut().zip(marks.pressure).zip(["disk", "memory"]) {
             *limits = match marks {
                 [None, _] => None,
                 [Some(high), Some(low)] if low <= high => Some(Limits { high, low }),
@@ -256,6 +272,14 @@ impl Config {
                 }
             };
         }
+        c.disk_temp = match marks.heat {
+            [None, _] => None,
+            [Some(high), Some(low)] if low < high => Some(Limits { high, low }),
+            [Some(high), Some(low)] => {
+                return Err(format!("disk_temp_low ({low}) must be below disk_temp_high ({high})"));
+            }
+            _ => return Err("disk_temp_low must be a number; for no brake, set disk_temp_high to off".into()),
+        };
         c.written = [c.per_run, c.max_runs].map(|n| (n > 0).then_some(n));
         if c.per_run == 0 {
             // Three builds fill the pool, and one alone cannot flood the disk.
@@ -286,18 +310,21 @@ impl Config {
             "max_threads_per_run" => self.per_run = number(v, 1, MAX_THREADS)?,
             "pressure_high" => {
                 let v = percent(v)?;
-                marks.iter_mut().for_each(|m| m[0] = v);
+                marks.pressure.iter_mut().for_each(|m| m[0] = v);
             }
             "pressure_low" => {
                 let v = percent(v)?;
-                marks.iter_mut().for_each(|m| m[1] = v);
+                marks.pressure.iter_mut().for_each(|m| m[1] = v);
             }
-            "disk_pressure_high" => marks[0][0] = percent(v)?,
-            "disk_pressure_low" => marks[0][1] = percent(v)?,
-            "memory_pressure_high" => marks[1][0] = percent(v)?,
-            "memory_pressure_low" => marks[1][1] = percent(v)?,
+            "disk_pressure_high" => marks.pressure[0][0] = percent(v)?,
+            "disk_pressure_low" => marks.pressure[0][1] = percent(v)?,
+            "memory_pressure_high" => marks.pressure[1][0] = percent(v)?,
+            "memory_pressure_low" => marks.pressure[1][1] = percent(v)?,
+            "disk_temp_high" => marks.heat[0] = degrees(v)?,
+            "disk_temp_low" => marks.heat[1] = degrees(v)?,
             "paused" => self.paused = switch(v)?,
             "pressure_dir" => self.pressure_dir = Some(PathBuf::from(v)),
+            "sensor_dir" => self.sensor_dir = Some(PathBuf::from(v)),
             "max_runs" => self.max_runs = number(v, 1, MAX_THREADS)?,
             "min_free_memory" => self.min_free = size(v, m.memory)?.unwrap_or(0),
             "scope" => self.scope = switch(v)?,
@@ -331,6 +358,18 @@ fn percent(v: &str) -> Result<Option<f64>, String> {
     match v.trim_end_matches('%').trim().parse::<f64>() {
         Ok(p) if (0.0..=100.0).contains(&p) => Ok(Some(p)),
         _ => Err(format!("`{v}` is not a percentage from 0 to 100, or off")),
+    }
+}
+
+fn degrees(v: &str) -> Result<Option<f64>, String> {
+    if v == "off" {
+        return Ok(None);
+    }
+    match v.trim_end_matches(['C', 'c']).trim().parse::<f64>() {
+        Ok(t) if TEMPERATURES.contains(&t) => Ok(Some(t)),
+        _ => {
+            Err(format!("`{v}` is not a temperature from {} to {} C, or off", TEMPERATURES.start(), TEMPERATURES.end()))
+        }
     }
 }
 
@@ -382,6 +421,26 @@ mod tests {
     fn defaults_follow_the_machine() {
         let c = cfg("", &[]).unwrap();
         assert_eq!((c.threads, c.max_runs, c.min_free), (16, 4, 10 << 30));
+    }
+
+    #[test]
+    fn the_marks_for_the_temperature() {
+        assert_eq!(cfg("", &[]).unwrap().disk_temp, Some(Limits { high: 75.0, low: 68.0 }));
+        // The general names are for the pressure only.
+        let c = cfg("pressure_high = off\ndisk_temp_high = 80 C", &[("BUILDQ_DISK_TEMP_LOW", "70.5")]).unwrap();
+        assert_eq!((c.pressure, c.disk_temp), ([None; 2], Some(Limits { high: 80.0, low: 70.5 })));
+        assert_eq!(cfg("disk_temp_high = off", &[]).unwrap().disk_temp, None);
+        for bad in [
+            "disk_temp_high = 60",
+            "disk_temp_low = 75",
+            "disk_temp_low = off",
+            "disk_temp_low = 19",
+            "disk_temp_high = 111",
+            "disk_temp_high = nan",
+            "disk_temp_high = hot",
+        ] {
+            assert!(cfg(bad, &[]).unwrap_err().contains("disk_temp"), "{bad}");
+        }
     }
 
     #[test]

@@ -4,6 +4,9 @@
 //! Linux measures pressure (PSI) in /proc/pressure: the share of time in which
 //! all work stood still because it waited for the disk or for memory. macOS only
 //! tells one of three levels for the memory.
+//!
+//! A drive that gets too hot slows itself down until nothing moves. So there is
+//! also a brake for its temperature (`Heat`).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -17,12 +20,14 @@ const WINDOW_MS: u64 = 2000;
 pub const SAMPLE_MS: u64 = 250;
 /// Careful growth: one more thread in this time.
 const PACE_MS: u64 = 200;
+/// Time between two looks at the temperature. It changes slowly.
+pub const HEAT_MS: u64 = 5000;
 /// After the brake was on, a build stays careful for this long.
 const CAREFUL_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
-    /// Percent. The brake goes on at `high` and off below `low`.
+    /// Percent, or degrees Celsius. The brake goes on at `high` and off below `low`.
     pub high: f64,
     pub low: f64,
 }
@@ -100,6 +105,114 @@ pub fn read(dir: Option<&Path>) -> [Option<Pressure>; 2] {
 /// Files in the format of Linux. None where there is no such file.
 pub fn read_files(dir: &Path) -> [Option<Pressure>; 2] {
     ["io", "memory"].map(|f| parse(&std::fs::read_to_string(dir.join(f)).ok()?).map(Pressure::Stall))
+}
+
+/// The temperature of the hottest drive, in degrees Celsius. `dir` is for tests.
+fn temperature(dir: Option<&Path>) -> Option<f64> {
+    dir.map_or_else(sys::disk_temperature, read_sensors)
+}
+
+/// A folder in the format of /sys/class/hwmon. NVMe drives have the name `nvme`
+/// there, SATA drives `drivetemp` (when that module is loaded). A drive without a
+/// sensible value does not count.
+pub fn read_sensors(dir: &Path) -> Option<f64> {
+    let one = |sensor: &Path| {
+        let read = |f: &str| std::fs::read_to_string(sensor.join(f)).ok();
+        if !matches!(read("name")?.trim(), "nvme" | "drivetemp") {
+            return None;
+        }
+        // In thousandths of a degree.
+        let v = read("temp1_input")?.trim().parse::<i64>().ok()? as f64 / 1000.0;
+        (v > 0.0 && v <= 120.0).then_some(v)
+    };
+    std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| one(&e.path())).reduce(f64::max)
+}
+
+/// Looks at the temperature, but not too often.
+#[derive(Default)]
+pub struct Thermometer {
+    looked: Option<u64>,
+    value: Option<f64>,
+}
+
+impl Thermometer {
+    pub fn read(&mut self, dir: Option<&Path>, now: u64) -> Option<f64> {
+        if self.looked.is_none_or(|t| now >= t + HEAT_MS) {
+            self.looked = Some(now);
+            self.value = temperature(dir);
+        }
+        self.value
+    }
+}
+
+/// The brake for a hot drive. While it is on, a build gets no new threads, and no
+/// new build starts beside another one.
+pub struct Heat {
+    limits: Option<Limits>,
+    meter: Thermometer,
+    value: Option<f64>,
+    on: bool,
+    careful_until: u64,
+    careful: bool,
+}
+
+impl Heat {
+    pub fn new(limits: Option<Limits>) -> Heat {
+        Heat { limits, meter: Thermometer::default(), value: None, on: false, careful_until: 0, careful: false }
+    }
+
+    pub fn set_limits(&mut self, limits: Option<Limits>) {
+        self.limits = limits;
+    }
+
+    pub fn active(&self) -> bool {
+        self.limits.is_some()
+    }
+
+    /// Call it as often as you like. `others`: is this brake on in another build?
+    pub fn update(&mut self, dir: Option<&Path>, now: u64, others: impl FnOnce() -> bool) {
+        let value = if self.active() { self.meter.read(dir, now) } else { None };
+        self.judge(value, now, others);
+    }
+
+    fn judge(&mut self, value: Option<f64>, now: u64, others: impl FnOnce() -> bool) {
+        self.value = value;
+        // No value: never hold a build back for something that we cannot see.
+        let above_low = match (value, self.limits) {
+            (Some(v), Some(l)) => {
+                self.on = v >= l.high || (v >= l.low && (self.on || others()));
+                v >= l.low
+            }
+            _ => {
+                self.on = false;
+                false
+            }
+        };
+        if self.on {
+            self.careful_until = now + CAREFUL_MS;
+        }
+        self.careful = above_low || now < self.careful_until;
+    }
+
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    /// It is warm, or the brake was on a short time ago.
+    pub fn careful(&self) -> bool {
+        self.careful
+    }
+
+    /// Why and until when, for people. None while the brake is off.
+    pub fn why(&self) -> Option<(String, String)> {
+        let (v, l) = (self.value.filter(|_| self.on)?, self.limits?);
+        Some((format!("disk {}, brake ON", celsius(v)), format!("below {} C", l.low)))
+    }
+}
+
+/// Without the rest: 74.9 is not yet 75.
+pub fn celsius(v: f64) -> String {
+    format!("{} C", v.floor())
 }
 
 pub struct Brake {
@@ -209,6 +322,7 @@ impl Brake {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -220,6 +334,70 @@ mod tests {
 
     fn avg(v: f64) -> [Option<Pressure>; 2] {
         [stall(v, 0), None]
+    }
+
+    #[test]
+    fn the_hottest_drive_counts_and_nonsense_does_not() {
+        let dir = std::env::temp_dir().join(format!("buildq sensors {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read_sensors(&dir), None);
+        let sensor = |n: usize, name: &str, value: Option<&str>| {
+            let d = dir.join(format!("hwmon{n}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("name"), format!("{name}\n")).unwrap();
+            if let Some(v) = value {
+                std::fs::write(d.join("temp1_input"), v).unwrap();
+            }
+            read_sensors(&dir)
+        };
+        // The processor may be as hot as it likes.
+        assert_eq!(sensor(0, "k10temp", Some("95000\n")), None);
+        for bad in ["", "hot", "0\n", "-5000\n", "120001\n", "99999999999999999999\n"] {
+            assert_eq!(sensor(1, "nvme", Some(bad)), None, "{bad}");
+        }
+        assert_eq!(sensor(2, "nvme", None), None);
+        assert_eq!(sensor(3, "nvme", Some("42850\n")), Some(42.85));
+        assert_eq!(sensor(4, "drivetemp", Some("61000\n")), Some(61.0));
+        assert_eq!(sensor(5, "nvme", Some("50000\n")), Some(61.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_hot_drive_puts_the_brake_on_until_it_is_cool() {
+        let limits = Some(Limits { high: 75.0, low: 68.0 });
+        let mut h = Heat::new(limits);
+        let mut now = 0;
+        let mut look = |h: &mut Heat, v: Option<f64>, others: bool| {
+            now += HEAT_MS;
+            h.judge(v, now, || others);
+            (h.on(), h.careful())
+        };
+        assert_eq!(look(&mut h, Some(60.0), false), (false, false));
+        assert_eq!(look(&mut h, Some(74.9), false), (false, true));
+        assert_eq!(look(&mut h, Some(75.0), false), (true, true));
+        assert_eq!(h.why().unwrap(), ("disk 75 C, brake ON".into(), "below 68 C".into()));
+        assert_eq!(look(&mut h, Some(68.0), false), (true, true));
+        assert_eq!(look(&mut h, Some(67.9), true), (false, true));
+        assert!(h.why().is_none());
+        for _ in 0..12 {
+            look(&mut h, Some(50.0), false);
+        }
+        assert!(!h.careful());
+        // Between the marks, a new build does as the others do.
+        assert_eq!(look(&mut h, Some(70.0), true), (true, true));
+        // A sensor that is gone, or the setting `off`, never holds a build back.
+        assert!(!look(&mut h, None, true).0);
+        assert!(look(&mut h, Some(80.0), false).0);
+        h.set_limits(None);
+        assert!(!look(&mut h, Some(80.0), true).0);
+    }
+
+    #[test]
+    fn the_thermometer_does_not_look_too_often() {
+        let mut t = Thermometer { looked: Some(1000), value: Some(50.0) };
+        let nowhere = Some(Path::new("/no such folder"));
+        assert_eq!(t.read(nowhere, 1000 + HEAT_MS - 1), Some(50.0));
+        assert_eq!(t.read(nowhere, 1000 + HEAT_MS), None);
     }
 
     #[test]

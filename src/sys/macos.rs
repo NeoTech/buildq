@@ -25,10 +25,16 @@ use crate::brake::{Level, Pressure};
 #[cfg(feature = "tui")]
 pub const MEASURES_DISK: bool = false;
 
+/// See `no_effect`.
+pub fn disk_temperature() -> Option<f64> {
+    None
+}
+
 /// Why a setting does nothing on this system.
 pub fn no_effect(setting: &str) -> Option<&'static str> {
     match setting {
         "disk_pressure_high" | "disk_pressure_low" => Some("macOS does not measure disk pressure"),
+        "disk_temp_high" | "disk_temp_low" => Some("macOS does not tell the temperature of a disk without root"),
         "memory_pressure_high" | "memory_pressure_low" | "pressure_high" | "pressure_low" => {
             Some("macOS measures memory pressure in levels, so only `off` counts")
         }

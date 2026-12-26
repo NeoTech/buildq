@@ -93,6 +93,15 @@ impl Lab {
         fs::rename(new, self.dir.join("pressure").join(what)).unwrap();
     }
 
+    /// A drive with this temperature, in the format of /sys/class/hwmon.
+    fn heat(&self, celsius: u32) {
+        let drive = self.dir.join("sensors/hwmon0");
+        fs::create_dir_all(&drive).unwrap();
+        fs::write(drive.join("name"), "nvme\n").unwrap();
+        fs::write(drive.join("new"), format!("{celsius}000\n")).unwrap();
+        fs::rename(drive.join("new"), drive.join("temp1_input")).unwrap();
+    }
+
     /// Forget the steps that have ended, so that `peak` begins again from now.
     fn peak_from_here(&self, mut act: impl FnMut()) -> i32 {
         let lines = self.read("log").lines().count();
@@ -149,6 +158,8 @@ impl Lab {
             .env("BUILDQ_CONFIG", self.dir.join("config"))
             .env("BUILDQ_DIR", self.dir.join("state"))
             .env("BUILDQ_PRESSURE_DIR", self.dir.join("pressure"))
+            // Without `heat` there is no drive.
+            .env("BUILDQ_SENSOR_DIR", self.dir.join("sensors"))
             .env("BUILDQ_LOG", self.dir.join("runs.log"))
             .envs(self.env.iter().cloned())
             .stdin(Stdio::null());
@@ -341,6 +352,81 @@ fn pressure_brakes_a_running_build_and_lets_it_go_again() {
         lab.until_status("brake off");
         settled(&lab, "threads  4 of 4");
     }
+}
+
+#[test]
+fn a_hot_drive_brakes_a_running_build_and_lets_it_go_again() {
+    let lab = Lab::new("heat");
+    lab.heat(60);
+    let _a = lab.build(&["a", "100000", "4", "600"]);
+    until("it uses all", || lab.peak(None) == 4);
+    assert!(lab.status().contains("disk 60 C, brake off"), "{}", lab.status());
+    lab.heat(80);
+    lab.until_status("threads  1 of 4");
+    assert!(lab.status().contains("disk 80 C, brake ON"), "{}", lab.status());
+    lab.comes_down_to(1);
+    // Between the two marks it stays on, also after the build has looked again.
+    lab.heat(70);
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(lab.status().contains("disk 70 C, brake ON"), "{}", lab.status());
+    assert_eq!(lab.peak_from_here(|| more_steps(&lab, "a", 10)), 1);
+    lab.heat(60);
+    lab.until_status("brake off (on at 75 C");
+    settled(&lab, "threads  4 of 4");
+}
+
+#[test]
+fn while_a_drive_is_hot_one_build_runs_and_the_next_one_waits() {
+    let lab = Lab::new("heat-queue");
+    lab.heat(80);
+    let wait = |n: u32| lab.sh(&format!("until [ -e $DIR/go{n} ]; do sleep 0.02; done"));
+    // Alone it starts, or nothing would ever go on.
+    let mut a = wait(1);
+    lab.until_status("running  1");
+    let mut b = wait(2);
+    lab.until_status("waiting  1");
+    std::thread::sleep(Duration::from_secs(1));
+    let status = lab.status();
+    assert!(status.contains("running  1") && status.contains("waiting  1"), "{status}");
+    // Still hot: the next one gets its turn when the first one has ended.
+    lab.touch("go1");
+    ok(&mut a);
+    lab.until_status("running  1");
+    lab.until_status("waiting  0");
+    let mut c = wait(3);
+    lab.until_status("waiting  1");
+    // Cool again: it starts beside the other one.
+    lab.heat(50);
+    lab.until_status("running  2");
+    lab.touch("go2");
+    lab.touch("go3");
+    ok(&mut b);
+    ok(&mut c);
+}
+
+#[test]
+fn a_waiting_build_says_how_hot_the_drive_is() {
+    let lab = Lab::new("heat-says");
+    lab.heat(78);
+    let _a = lab.sh("exec sleep 600");
+    lab.until_status("running  1");
+    let err = lab.dir.join("err");
+    let mut b = lab.cmd(&["sh", "-c", "exit 0"]).stderr(fs::File::create(&err).unwrap()).spawn().unwrap();
+    let want = "buildq: waiting: disk 78 C, brake ON: a new build waits until it is below 68 C";
+    until("the reason", || lab.read("err").contains(want));
+    lab.heat(40);
+    assert!(end_of(&mut b).success());
+}
+
+#[test]
+fn without_a_sensor_or_with_off_no_drive_is_too_hot() {
+    let lab = Lab::new("heat-none");
+    assert!(lab.status().contains("so there is no brake for it") || lab.status().contains("not measured on this"));
+    lab.heat(90);
+    let lab = lab.set("BUILDQ_DISK_TEMP_HIGH", "off");
+    assert!(lab.status().contains("disk 90 C, brake switched off"), "{}", lab.status());
+    ok(&mut lab.steps("a", 12, 4));
+    assert_eq!(lab.peak(None), 4);
 }
 
 #[test]
@@ -1005,6 +1091,8 @@ fn set_keeps_the_file_the_link_and_the_changes_of_others() {
         ["max_runs", "2"],
         ["disk_pressure_low", "20"],
         ["memory_pressure_high", "0"],
+        ["disk_temp_high", "60"],
+        ["disk_temp_low", "5"],
         ["paused", "maybe"],
         ["dir", "/x"],
         ["threads", "1\nmax_runs = 9"],
@@ -1022,6 +1110,8 @@ fn set_keeps_the_file_the_link_and_the_changes_of_others() {
         ("disk_pressure_low", "2"),
         ("memory_pressure_high", "32"),
         ("memory_pressure_low", "3"),
+        ("disk_temp_high", "80"),
+        ("disk_temp_low", "70"),
         ("min_free_memory", "1M"),
         ("max_threads_per_run", "1"),
         ("paused", "off"),

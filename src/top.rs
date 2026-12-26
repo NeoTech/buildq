@@ -19,13 +19,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Sparkline, Table};
 use ratatui::{Frame, Terminal};
 
-use crate::brake::{Limits, Pressure};
+use crate::brake::{celsius, Limits, Pressure, Thermometer};
 use crate::config::{environment, fixed_by, Config};
 use crate::panel::{After, Panel};
 use crate::run::gib;
 use crate::settings::{self, Live};
 use crate::snapshot::{self, clean, Build, Finished, Snapshot, Steps};
-use crate::status::{marks, percent};
+use crate::status::{heat_marks, marks, percent};
 use crate::sys::{self, Exit, Stops};
 
 const REFRESH: Duration = Duration::from_secs(1);
@@ -54,6 +54,7 @@ struct View {
     per_run: usize,
     max_runs: usize,
     pressure: [Option<Limits>; 2],
+    disk_temp: Option<Limits>,
     paused: bool,
     /// What the user must know about the settings.
     notices: Vec<String>,
@@ -208,6 +209,10 @@ impl View {
             let text = "PAUSED: no new build starts, running ones go on (p = go on)";
             lines.push(Line::styled(text, BOLD.fg(Color::Black).bg(Color::Yellow)));
         }
+        if let Some(t) = self.now.temperature.filter(|_| self.too_hot()) {
+            let text = format!("disk {}, brake ON ({})", celsius(t), heat_marks(self.disk_temp));
+            lines.push(Line::styled(text, BOLD.fg(Color::Red)));
+        }
         lines.extend(self.notices.iter().map(|n| Line::styled(n.clone(), BOLD.fg(Color::Red))));
         lines.extend([
             Line::from(vec![
@@ -238,14 +243,34 @@ impl View {
                 .chain(disk_pressure)
                 .collect::<Vec<_>>(),
             ),
-            Line::from(vec![
-                brake,
-                gap(),
-                Span::raw("memory pressure "),
-                Span::styled(percent(memory), hot(memory, memory_limits)),
-            ]),
+            Line::from(
+                [
+                    brake,
+                    gap(),
+                    Span::raw("memory pressure "),
+                    Span::styled(percent(memory), hot(memory, memory_limits)),
+                ]
+                .into_iter()
+                .chain(self.temperature())
+                .collect::<Vec<_>>(),
+            ),
         ]);
         lines
+    }
+
+    /// What the header says about the hottest drive. Nothing without a sensor.
+    fn temperature(&self) -> Vec<Span<'static>> {
+        let Some(t) = self.now.temperature else { return Vec::new() };
+        let color = match self.disk_temp {
+            Some(_) if self.too_hot() => BOLD.fg(Color::Red),
+            Some(l) if t >= l.low => BOLD.fg(Color::Yellow),
+            _ => BOLD,
+        };
+        vec![Span::raw("   disk "), Span::styled(celsius(t), color)]
+    }
+
+    fn too_hot(&self) -> bool {
+        self.now.too_hot(self.disk_temp)
     }
 
     fn extra_lines(&self) -> usize {
@@ -265,7 +290,8 @@ impl View {
         let low = height < LOW;
         let edge = if low { 1 } else { 2 };
         let one = edge + 1;
-        let lines = 3 + self.notices.len() + usize::from(self.paused);
+        let hot = self.too_hot() && self.now.temperature.is_some();
+        let lines = 3 + self.notices.len() + usize::from(self.paused) + usize::from(hot);
         let header = if low { take(1, lines) } else { take(lines + 2, lines + 2) };
         let footer = if self.live && height >= 8 { take(1, 1) } else { 0 };
         // First a little for each important box, then what it wants.
@@ -398,7 +424,7 @@ impl View {
         if runs.is_empty() {
             return self.draw_lines(f, area, low, title, Vec::new(), "no build runs under buildq");
         }
-        let limit = |b: &Build| match (b.braked, self.now.builds.len()) {
+        let limit = |b: &Build| match (b.braked || b.hot, self.now.builds.len()) {
             (true, _) => 1,
             // A build that is alone may use the pool while the machine is quiet.
             (_, 1) => self.pool,
@@ -415,7 +441,7 @@ impl View {
                     s.map_or((String::new(), String::new()), |s| (count(s.compiling), count(s.linking)));
                 let state = if b.stopped {
                     "stopped"
-                } else if b.braked {
+                } else if b.braked || b.hot {
                     "braked"
                 } else {
                     ""
@@ -520,6 +546,7 @@ struct Collector {
     scanned_pids: Vec<i32>,
     bar_since: Option<Instant>,
     log_seen: Option<(u64, std::time::SystemTime)>,
+    meter: Thermometer,
     folder: PathBuf,
 }
 
@@ -544,6 +571,7 @@ impl Collector {
             scanned_pids: Vec::new(),
             bar_since: None,
             log_seen: None,
+            meter: Thermometer::default(),
             folder,
         }
     }
@@ -555,12 +583,12 @@ impl Collector {
         let v = &mut self.view;
         let cfg = &self.live.cfg;
         (v.pool, v.per_run, v.max_runs) = (cfg.threads, cfg.per_run, cfg.max_runs);
-        (v.pressure, v.paused) = (cfg.pressure, cfg.paused);
+        (v.pressure, v.disk_temp, v.paused) = (cfg.pressure, cfg.disk_temp, cfg.paused);
         v.notices = cfg.notes.clone();
         if let Some(e) = &self.live.error {
             v.notices.insert(0, format!("MISTAKE in the config file, old values stay: {}", clean(e)));
         }
-        v.now = snapshot::take(cfg);
+        v.now = snapshot::take(cfg, &mut self.meter);
         let other = v.now.builds.iter().filter(|b| b.running && b.pool != 0 && b.pool != cfg.threads).count();
         if other > 0 {
             v.notices.push(format!("{other} running builds still use another pool size"));
@@ -864,12 +892,19 @@ mod tests {
         };
         View {
             steps: vec![Steps { compiling: 7, linking: 2 }; builds.len()],
-            now: Snapshot { builds, threads: 9, free: Some(5 << 30), pressure: [Some(r), Some(r)] },
+            now: Snapshot {
+                builds,
+                threads: 9,
+                free: Some(5 << 30),
+                pressure: [Some(r), Some(r)],
+                temperature: Some(47.8),
+            },
             finished: vec![done(0), done(101)],
             pool: 16,
             per_run: 6,
             max_runs: 4,
             pressure: [Some(Limits { high: 20.0, low: 5.0 }); 2],
+            disk_temp: Some(Limits { high: 75.0, low: 68.0 }),
             load: "1.00 2.00 3.00".into(),
             disk_free: Some(100 << 30),
             thread_bars: (0..400).map(|i| i % 16).collect(),
@@ -1003,6 +1038,29 @@ mod tests {
         has(&at(&v, 80, 15), &["BRAKE ON: disk pressure", "some 60.0%", "3/1", "braked"]);
         v.now.pressure = [Some(Pressure::Stall(Reading { avg10: 0.0, total: 0, some10: 0.0 })); 2];
         has(&at(&v, 80, 15), &["BRAKE ON: sudden pressure"]);
+    }
+
+    #[test]
+    fn the_brake_for_a_hot_drive_says_the_number() {
+        let mut v = view(1, 0);
+        let t = at(&v, 80, 15);
+        has(&t, &["memory pressure 2.5%   disk 47 C", "3/16"]);
+        assert!(!t.contains("brake ON"), "{t}");
+        v.now.temperature = Some(78.2);
+        v.now.builds.iter_mut().for_each(|b| b.hot = true);
+        has(
+            &at(&v, 80, 15),
+            &["disk 78 C, brake ON (on at 75 C, off below 68 C)", "brake off (on at 20%", "3/1", "braked"],
+        );
+        // Between the marks the builds know if it is on.
+        v.now.temperature = Some(70.0);
+        has(&at(&v, 80, 15), &["disk 70 C, brake ON"]);
+        v.now.builds.iter_mut().for_each(|b| b.hot = false);
+        assert!(!at(&v, 80, 15).contains("brake ON"));
+        (v.now.temperature, v.disk_temp) = (Some(90.0), None);
+        assert!(!at(&v, 80, 15).contains("brake ON"));
+        v.now.temperature = None;
+        assert!(!at(&v, 80, 15).contains(" C"));
     }
 
     #[test]

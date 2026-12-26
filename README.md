@@ -13,7 +13,8 @@ fixed, smaller limit, the machine is half idle when only one build runs.
 With buildq, all builds share one pool of threads. A build that is alone can use
 the whole pool. When a second one comes, the first one gives threads back as its
 compilers end. A build that has nothing to do leaves its threads to the others.
-When the disk or the memory cannot follow, all builds slow down.
+When the disk or the memory cannot follow, or a drive gets too hot, all builds slow
+down.
 
 There is no server to install or to start. You only put `buildq` before the
 command. This is `buildq top`, the live view:
@@ -21,7 +22,7 @@ command. This is `buildq top`, the live view:
     ┌──────────────────────────────────────────────────────────────────────────────┐
     │buildq   threads 9/16   runs 2/2   waiting 1   load 9.12 8.40 6.03            │
     │memory free 23.9 GiB   disk free 383.4 GiB   disk pressure some 0.0% full 0.0%│
-    │brake off (on at 20%, off below 5%)   memory pressure 0.0%                    │
+    │brake off (on at 20%, off below 5%)   memory pressure 0.0%   disk 47 C        │
     └──────────────────────────────────────────────────────────────────────────────┘
     ┌ Threads, 3m 10s ─────────────────────┐┌ Disk pressure full, max 0.0% ────────┐
     │                                      ││                                      │
@@ -83,6 +84,7 @@ Put `buildq` before each build, in every terminal:
     threads  9 of 16 in use, at most 6 for one build while others run or wait
     memory   21.4 GiB available, a new build needs 3.1 GiB
     pressure disk 1.2%, memory 0.0%; brake off (on at 20%, off below 5%)
+    heat     disk 47 C, brake off (on at 75 C, off below 68 C)
     running  2 of at most 4
       pid 4242     0:02:10  threads 5  cargo test
       pid 4310     0:00:31  threads 4  cargo build --release
@@ -167,6 +169,7 @@ the others.
 | `disk_pressure_high`, `disk_pressure_low` | `BUILDQ_DISK_PRESSURE_HIGH`, `..._LOW` | `20%`, `5%` | the brake goes on at the high value and off below the low one; high = `off` for no brake | set, running builds |
 | `memory_pressure_high`, `memory_pressure_low` | `BUILDQ_MEMORY_PRESSURE_HIGH`, `..._LOW` | `20%`, `5%` | the same for the memory | set, running builds |
 | `pressure_high`, `pressure_low` | `BUILDQ_PRESSURE_HIGH`, `..._LOW` | | one value for both; the exact names above win | set, running builds |
+| `disk_temp_high`, `disk_temp_low` | `BUILDQ_DISK_TEMP_HIGH`, `..._LOW` | `75`, `68` | the brake for a hot drive, in degrees Celsius from 20 to 110: on at the high value, off below the low one; high = `off` for no brake. Only on Linux | set, running and waiting builds |
 | `max_runs` | `BUILDQ_MAX_RUNS` | a quarter of `threads`, from 2 to 8 | most builds at once; never more than `threads` | set, builds that start later |
 | `min_free_memory` | `BUILDQ_MIN_FREE_MEMORY` | `10%` | a new build starts only with this much free memory | set, builds that start later |
 | `paused` | `BUILDQ_PAUSED` | `off` | with `on`, no new build starts | set, waiting builds |
@@ -227,6 +230,29 @@ If your kernel does not measure pressure, `buildq --status` says so. Then there
 is no brake, and `max_threads_per_run` also holds for a build that is alone. The
 same is true when both high values are `off`.
 
+## When a drive is too hot
+
+An SSD that gets too hot slows itself down, sometimes to a few megabytes in a
+second. Then all builds stand still, and the drive stays hot because they still
+want to write. So buildq reads the temperature of the drives each 5 s:
+
+- **At `disk_temp_high`** (75 C) the brake goes on. As with pressure, no build gets
+  new threads, steps that run go on, and each build keeps one thread. Also, no new
+  build starts while another one runs. One build can always run.
+- **From `disk_temp_low` on**, builds are careful, as under "some pressure".
+- **Below `disk_temp_low`** (68 C) it goes off, and waiting builds start. For a
+  minute after that, builds are still careful.
+
+`--status`, the view and the messages of a build say for example
+`disk 78 C, brake ON`.
+
+- buildq takes the hottest of all NVMe and SATA drives, also of one that no build
+  uses. If you have a drive that is always hot, set the values higher.
+- SATA drives have a value only when the kernel module `drivetemp` is loaded.
+- Without a sensor, or with a value that makes no sense, there is no brake.
+- Some drives get slow below 75 C, others only above 80 C. The data sheet of the
+  drive, or `nvme id-ctrl` (the line `wctemp`, in kelvin), says where it begins.
+
 ## On macOS
 
 Everything above works the same, with these differences:
@@ -234,6 +260,7 @@ Everything above works the same, with these differences:
 | | Linux | macOS |
 |---|---|---|
 | Disk pressure | measured, with a brake | not measured, so there is no brake for the disk. The settings `disk_pressure_*` do nothing |
+| Temperature of a drive | measured, with a brake | not read, so there is no brake. The settings `disk_temp_*` do nothing |
 | Memory pressure | in percent | one of three levels: from "warning" on, builds are careful; the brake is on while the level is "critical". Of `memory_pressure_high` only `off` counts |
 | Processor weight and memory limit for one build | with systemd | none. `scope`, `cpu_weight`, `memory_high`, `memory_max` and `swap_max` do nothing |
 | Free memory | `MemAvailable` of the kernel | free pages, file pages and pages that a program marked as not needed |
@@ -257,6 +284,7 @@ Everything above works the same, with these differences:
 | | Linux | Windows |
 |---|---|---|
 | Disk pressure | measured, with a brake | not measured, so there is no brake for the disk. The settings `disk_pressure_*` do nothing |
+| Temperature of a drive | measured, with a brake | not read, so there is no brake. The settings `disk_temp_*` do nothing |
 | Memory pressure | in percent | Windows says when memory is low (the brake is on) and when there is plenty (builds may grow). Between the two, builds are careful. Of `memory_pressure_high` only `off` counts |
 | Load average | in `buildq top` | shown as `-`; Windows has none |
 | `memory_max` | the rest goes to swap; when that is full, the build is ended | counts memory and swap together. Windows refuses more, so the compiler reports an error, and buildq says why |
@@ -328,7 +356,8 @@ the memory limit of a build do not count for compilers that sccache runs.
 inotify, systemd that may not set the limits, the brake with a real overloaded
 disk (the tests give it invented numbers; a real memory load was tried), and
 the death of both buildq processes in the same moment. On macOS also: sccache, a
-newer GNU make, a real high memory pressure, and several large builds over hours.
+newer GNU make, a real high memory pressure, a drive that is really too hot, and
+several large builds over hours.
 On Windows also: sccache, GNU make, the live view, Ctrl-C from a real keyboard, a
 real low memory, and several large builds over hours.
 The automatic tests use pools of at most 4 threads.
