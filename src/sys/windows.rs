@@ -355,6 +355,31 @@ pub fn patient<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
+/// The file itself, behind all links. It need not be there.
+///
+/// Not with canonicalize(): that opens the file and then asks for its name. If
+/// somebody replaces the file in between, the answer is the name of the deleted one.
+pub fn real_path(p: &Path) -> io::Result<PathBuf> {
+    let mut p = std::path::absolute(p)?;
+    for _ in 0..40 {
+        let link = match patient(|| p.symlink_metadata()) {
+            Ok(m) => m.is_symlink(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let folder = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        if !link {
+            // Nobody replaces the folder.
+            return Ok(match (std::fs::canonicalize(&folder), p.file_name()) {
+                (Ok(f), Some(name)) => f.join(name),
+                _ => p,
+            });
+        }
+        p = folder.join(std::fs::read_link(&p)?);
+    }
+    Err(io::Error::other("too many links"))
+}
+
 fn in_use(e: &io::Error) -> bool {
     let all = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_DELETE_PENDING];
     all.iter().any(|n| e.raw_os_error() == Some(*n as i32))
@@ -1040,6 +1065,7 @@ impl Guard {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn lab(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("buildq {name} {}", std::process::id()));
@@ -1088,6 +1114,31 @@ mod tests {
         drop(a);
         until("the lock goes with its file", || !is_locked(&b, at + 6));
         drop(b);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_replaced_keeps_its_path() {
+        let dir = lab("path");
+        let (file, link) = (dir.join("file"), dir.join("link"));
+        std::fs::write(&file, "0").unwrap();
+        std::os::windows::fs::symlink_file("file", &link).unwrap();
+        let want = std::fs::canonicalize(&dir).unwrap().join("file");
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (dir, file, done) = (dir.clone(), file.clone(), done.clone());
+            std::thread::spawn(move || {
+                for n in 0..500 {
+                    replace(&dir.join("new"), &file, &n.to_string(), access(&file)).unwrap();
+                }
+                done.store(true, Ordering::Relaxed);
+            })
+        };
+        while !done.load(Ordering::Relaxed) {
+            assert_eq!([real_path(&file).unwrap(), real_path(&link).unwrap()], [want.clone(), want.clone()]);
+        }
+        writer.join().unwrap();
+        assert_eq!(real_path(&dir.join("none")).unwrap(), want.with_file_name("none"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -103,6 +103,11 @@ pub fn patient<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     f()
 }
 
+/// The file itself, behind all links.
+pub fn real_path(p: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(p)
+}
+
 /// Open it only to look.
 pub fn open_to_look(p: &Path) -> io::Result<File> {
     File::open(p)

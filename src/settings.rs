@@ -234,7 +234,7 @@ impl From<String> for Failed {
 impl Book {
     pub fn open(cfg: &Config) -> Result<Book, String> {
         let link = cfg.file.clone().ok_or("no place for a config file: set BUILDQ_CONFIG")?;
-        let path = match sys::patient(|| std::fs::canonicalize(&link)) {
+        let path = match sys::real_path(&link) {
             Ok(p) => p,
             Err(e) if e.kind() == ErrorKind::NotFound && link.symlink_metadata().is_err() => link,
             Err(e) => return Err(format!("cannot use {}: {e}", link.display())),
