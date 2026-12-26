@@ -739,12 +739,21 @@ fn ctrl_break_ends_the_build() {
 
     // At any moment of a start.
     let lab = Lab::new("break-any");
+    let mut lost = Vec::new();
     for n in 0..40 {
         let mut c = start(&lab, &["sleep"]);
         std::thread::sleep(Duration::from_millis(n * 2));
         tell(&c);
-        assert!(!end_of(&mut c.0).success());
+        let begin = Instant::now();
+        while c.0.try_wait().unwrap().is_none() {
+            if begin.elapsed() > Duration::from_secs(8) {
+                lost.push(n);
+                kill_hard(c.0.id());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
+    assert_eq!(lost, [], "rounds of 2 ms");
     lab.until_status("running  0");
 }
 

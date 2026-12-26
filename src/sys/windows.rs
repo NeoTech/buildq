@@ -830,6 +830,10 @@ const JOB_OBJECT_MSG_JOB_MEMORY_LIMIT: u32 = 10;
 /// Leftover processes get this long to react to Ctrl-C.
 const GRACE: Duration = Duration::from_secs(2);
 
+/// The console does not know a new program at once. A Ctrl-C in this time may not
+/// reach the command, so buildq must end it.
+const BIRTH: Duration = Duration::from_millis(500);
+
 /// A job object. Everything in it ends when its last handle is closed, unless
 /// `release` was called.
 struct Job {
@@ -941,12 +945,14 @@ impl Job {
 /// Run `build`. If this process is killed, the kernel ends the command too.
 pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result<Exit, String> {
     listen_to_console().map_err(|e| format!("console: {e}"))?;
-    build(&mut Guard { command: None, told_to_stop: false })
+    build(&mut Guard { command: None, begun: Instant::now(), told_to_stop: false })
 }
 
 /// What the build has of the outside: the wishes of the user, and the command.
 pub struct Guard {
     command: Option<(Job, Child)>,
+    /// When the command started.
+    begun: Instant,
     told_to_stop: bool,
 }
 
@@ -982,6 +988,7 @@ impl Guard {
         match spawn(command, env) {
             Ok(child) => {
                 self.command = Some((job, child));
+                self.begun = Instant::now();
                 Ok(Started::Running)
             }
             Err(e) => {
@@ -997,9 +1004,13 @@ impl Guard {
         let (job, child) = self.command.as_mut()?;
         if let Some(kind) = asked() {
             self.told_to_stop = true;
-            if closes(kind) {
-                job.stop_leftovers(Duration::ZERO);
-                return Some(INTERRUPTED);
+            // Also one from before the start is seen here, and it is `young` too.
+            let young = self.begun.elapsed() < BIRTH;
+            if closes(kind) || young {
+                job.stop_leftovers(if young { GRACE } else { Duration::ZERO });
+                let exit = child.try_wait().ok().flatten().map_or(INTERRUPTED, exit_of);
+                job.release();
+                return Some(exit);
             }
         }
         let exit = exit_of(child.try_wait().ok()??);
