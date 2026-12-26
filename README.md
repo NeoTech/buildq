@@ -1,7 +1,7 @@
 # buildq
 
 Run several builds on one machine without letting them fight for the processor,
-the memory and the disk. For Linux and macOS.
+the memory and the disk. For Linux, macOS and Windows.
 
     buildq cargo test
 
@@ -45,11 +45,13 @@ command. This is `buildq top`, the live view:
 
 ## Install
 
-You need Linux or macOS, and Rust 1.88 or later. The command is the same on both.
+You need Linux, macOS or Windows, and Rust 1.88 or later. The command is the same on
+all of them.
 
     cargo install --locked --git https://github.com/NeoTech/buildq
 
-The live view needs the crate `ratatui`. Without it, buildq needs only `libc`:
+The live view needs the crate `ratatui`. Without it, buildq needs only `libc`, or
+`windows-sys` on Windows:
 
     cargo install --locked --git https://github.com/NeoTech/buildq --no-default-features
 
@@ -171,7 +173,7 @@ the others.
 | `scope` | `BUILDQ_SCOPE` | `on` | put each build in its own systemd scope, for the next four settings | builds that start later |
 | `cpu_weight` | `BUILDQ_CPU_WEIGHT` | `50` | share of the processor when it is full; normal programs have 100 | builds that start later |
 | `memory_high` | `BUILDQ_MEMORY_HIGH` | `60%` | above this, one build is slowed down | builds that start later |
-| `memory_max` | `BUILDQ_MEMORY_MAX` | `70%` | one build never has more than this; the rest goes to swap, and when that is full too, Linux ends the build. Not on macOS | builds that start later |
+| `memory_max` | `BUILDQ_MEMORY_MAX` | `70%` | one build never has more than this; the rest goes to swap, and when that is full too, Linux ends the build. Not on macOS; different on Windows | builds that start later |
 | `swap_max` | `BUILDQ_SWAP_MAX` | `off` | most swap for one build; with `0`, a build that needs more than `memory_max` is ended at once | builds that start later |
 | `makeflags` | `BUILDQ_MAKEFLAGS` | `off` | offer the pool to make and ninja too | builds that start later |
 | `log` | `BUILDQ_LOG` | `~/.local/state/buildq/runs.log` | the run log, or `off` | a new buildq |
@@ -248,6 +250,33 @@ Everything above works the same, with these differences:
 - The automatic tests run on macOS 26 (Apple Silicon) and macOS 15 (Intel). Other
   versions are not tested.
 
+## On Windows
+
+Everything above works the same, with these differences:
+
+| | Linux | Windows |
+|---|---|---|
+| Disk pressure | measured, with a brake | not measured, so there is no brake for the disk. The settings `disk_pressure_*` do nothing |
+| Memory pressure | in percent | Windows says when memory is low (the brake is on) and when there is plenty (builds may grow). Between the two, builds are careful. Of `memory_pressure_high` only `off` counts |
+| Load average | in `buildq top` | not shown; Windows has none |
+| `memory_max` | the rest goes to swap; when that is full, the build is ended | counts memory and swap together. Windows refuses more, so the compiler reports an error, and buildq says why |
+| `memory_high`, `swap_max` | work | do nothing |
+| `cpu_weight` | 1 to 10000 | Windows knows 9 steps; 100 is the middle one, 50 is step 2 |
+| Ctrl-C | goes to the command | the same. In the first half second of a command, buildq ends the build itself |
+| `kill`, or "End task", for buildq | the build ends | the build ends at once, without a chance to clean up. A server that this build started, such as sccache, ends too |
+| Only the command is killed | what it started is ended too | what it started runs to its end, outside the pool |
+| buildq notices a change | at once | within 0.05 s; it looks 20 times each second |
+| `buildq top` | shows the folder of a build | not known for running builds; the finished ones have it |
+| Tools that are `.cmd` files, such as `npm` | | found without the ending |
+| Settings | `~/.config/buildq/config` | `%APPDATA%\buildq\config` |
+| Run log | `~/.local/state/buildq/runs.log` | `%LOCALAPPDATA%\buildq\runs.log` |
+| Shared state | `/run/user/<your id>/buildq` | `%LOCALAPPDATA%\buildq\run` |
+
+- `top_command` runs with `cmd`, not with `sh`.
+- WSL is Linux: buildq there and buildq in Windows do not know each other.
+- The automatic tests run on @@WIN@@. Other versions are not tested. They do not
+  test the live view on Windows, only `buildq top --once`.
+
 ## With sccache
 
 It works together. There are two things to know.
@@ -274,7 +303,7 @@ the memory limit of a build do not count for compilers that sccache runs.
 
 ## Limits
 
-- **Linux and macOS only.** On other systems it does not build.
+- **Linux, macOS and Windows only.** On other systems it does not build.
 - **It never ends a step that runs, also not a link.** A build that is alone on a
   quiet machine can start as many links at once as the pool has threads, and the
   brake can only hold back what comes after them. If that is too much for your
@@ -299,6 +328,8 @@ inotify, systemd that may not set the limits, the brake with a real overloaded
 disk (the tests give it invented numbers; a real memory load was tried), and
 the death of both buildq processes in the same moment. On macOS also: sccache, a
 newer GNU make, a real high memory pressure, and several large builds over hours.
+On Windows also: sccache, GNU make, the live view, Ctrl-C from a real keyboard, a
+real low memory, and several large builds over hours.
 The automatic tests use pools of at most 4 threads.
 
 ## How it works, in short

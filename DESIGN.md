@@ -325,9 +325,45 @@ With `makeflags = on` it reports no error. It takes only the `-j` from the varia
 and starts that many steps, outside the pool (there is a test for it). `makeflags`
 is off by default.
 
+## 11. Windows
+
+`src/sys/windows.rs` has all of it. Three things are simpler than on unix, and two
+are weaker.
+
+**Locks.** `LockFileEx` locks single bytes for one handle, and Windows frees them when
+the process is gone. It has no question "is this locked?". So buildq takes a shared
+lock for a moment to find out. Two that ask do not disturb each other. Somebody who
+wants the lock in that moment tries again. The same handle can lock its own byte
+twice, and the first unlock would then free the wrong one, so buildq remembers its
+own bytes and never asks about those.
+
+**The job server** is a semaphore with a name. cargo, rustc and GNU make for Windows
+know that form of `--jobserver-auth`. Each build has a new name, because a server from
+an old build can still have the old one open. The file `semaphore-<place>` tells the
+name to `--status`.
+
+**One process.** buildq puts itself into a job object before it starts the command.
+Everything that is started after that is in the job from its first moment. Windows
+ends all of it when the last handle of the job is closed, so also after "End task".
+There is no front and no keeper. When a build ends by itself, buildq takes that rule
+off, and a server that it started can stay. The job also has the memory limit and the
+processor weight.
+
+**Looking.** Windows tells nobody that a client took a thread from a semaphore, or that
+a lock is free again. buildq looks 20 times each second. A test checks that this
+costs almost no processor time.
+
+**Ctrl-C** goes to all programs of the console. buildq waits for the command to end and
+then ends what is left after 2 s. The console does not know a new program at once.
+A Ctrl-C in the first 0.5 s may not reach the command, so then buildq ends it.
+
+**What killed the command?** Windows has only a number for the end of a program, not a
+signal. So buildq cannot see that the command was killed, and leaves what it had
+started. On unix it ends that too.
+
 ## Not done
 
 - One pool for several users.
 - Limits for test programs in number of threads. The weight is enough for a fair
   share, but many test threads still run at once.
-- Other systems than Linux and macOS.
+- Other systems than Linux, macOS and Windows.
