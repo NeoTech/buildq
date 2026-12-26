@@ -129,7 +129,7 @@ fn every_way_out_restores_the_terminal() {
         }
         t.until(LEAVE);
         t.until(CURSOR);
-        let s = t.child.wait().unwrap();
+        let s = system::end_of(&mut t.child);
         let want = match way {
             "TERM" => Some(libc::SIGTERM),
             "HUP" => Some(libc::SIGHUP),
@@ -165,7 +165,7 @@ fn a_panic_restores_the_terminal_and_can_be_read() {
     t.until("a test asked for this");
     let (leave, message) = (t.seen.find(LEAVE), t.seen.find("a test asked for this"));
     assert!(leave.is_some() && leave < message, "{:?}", t.seen);
-    assert_eq!(t.child.wait().unwrap().code(), Some(101));
+    assert_eq!(system::end_of(&mut t.child).code(), Some(101));
     t.until(CURSOR);
     assert_eq!(settings(&t.side), before);
 }
@@ -183,7 +183,7 @@ fn it_draws_again_after_a_new_size_and_a_hanging_command_does_not_stop_it() {
     t.until("\x1b[40;");
     t.screen.write_all(b"q").unwrap();
     t.until(LEAVE);
-    assert!(t.child.wait().unwrap().success());
+    assert!(system::end_of(&mut t.child).success());
 }
 
 #[test]
@@ -282,7 +282,7 @@ fn once_shows_builds_and_changes_nothing() {
     assert!(!p.contains('\x1b'));
     for mut b in builds {
         unsafe { libc::kill(b.id() as i32, libc::SIGTERM) };
-        b.wait().unwrap();
+        system::end_of(&mut b);
     }
 }
 

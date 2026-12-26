@@ -15,7 +15,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 mod system;
-use system::{alive, child_of, open_files, server, ticks};
+use system::{alive, child_of, end_of, open_files, output_of, server, ticks};
 
 const LATE: Duration = Duration::from_secs(60);
 
@@ -146,7 +146,7 @@ impl Lab {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.cmd(args).output().unwrap()
+        output_of(self.cmd(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap())
     }
 
     fn sh(&self, text: &str) -> Kill {
@@ -203,7 +203,7 @@ fn until(what: &str, mut ok: impl FnMut() -> bool) {
 }
 
 fn ok(k: &mut Kill) {
-    let s = k.0.wait().unwrap();
+    let s = end_of(&mut k.0);
     assert!(s.success(), "{s}");
 }
 
@@ -349,7 +349,7 @@ fn threads_come_back_after_kill_9() {
             _ => child_of(keeper),
         };
         signal(pid, libc::SIGKILL);
-        assert_eq!(a.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(end_of(&mut a.0).signal(), Some(libc::SIGKILL));
         lab.until_status("threads  0 of 4");
         lab.until_status("running  0");
         for p in lab.step_pids() {
@@ -455,7 +455,7 @@ fn exit_code_streams_and_arguments_pass_through() {
         let mut c = lab.cmd(&["sh", "-c", "cat; printf %s \"$1\"; echo err >&2; exit 42", "sh", odd]);
         let mut k = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         k.stdin.take().unwrap().write_all(b"in ").unwrap();
-        let out = k.wait_with_output().unwrap();
+        let out = output_of(k);
         assert_eq!(out.status.code(), Some(42));
         assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("in {odd}"));
         assert!(String::from_utf8(out.stderr).unwrap().ends_with("err\n"));
@@ -540,7 +540,7 @@ fn signals_reach_the_command_and_leave_nothing_behind() {
     let helper: i32 = lab.read("pid").trim().parse().unwrap();
     assert!(alive(helper));
     signal(a.0.id(), libc::SIGTERM);
-    assert_eq!(a.0.wait().unwrap().code(), Some(5));
+    assert_eq!(end_of(&mut a.0).code(), Some(5));
     assert!(!alive(helper));
 
     // One that still waits ends at once.
@@ -550,7 +550,7 @@ fn signals_reach_the_command_and_leave_nothing_behind() {
     let mut b = lab.sh("touch $DIR/ran");
     lab.until_status("waiting  1");
     signal(b.0.id(), libc::SIGINT);
-    assert_eq!(b.0.wait().unwrap().signal(), Some(libc::SIGINT));
+    assert_eq!(end_of(&mut b.0).signal(), Some(libc::SIGINT));
     lab.until_status("waiting  0");
     assert!(!lab.has("ran"));
 }
@@ -586,7 +586,7 @@ fn ctrl_c_on_a_terminal() {
     assert_eq!(lab.read("ints"), "x\n", "one Ctrl-C arrives once");
     assert!(k.0.try_wait().unwrap().is_none());
     term.write_all(b"\x03").unwrap();
-    assert_eq!(k.0.wait().unwrap().code(), Some(3));
+    assert_eq!(end_of(&mut k.0).code(), Some(3));
     let _ = term.read(&mut [0; 4096]);
 }
 
