@@ -565,7 +565,7 @@ impl Collector {
         if other > 0 {
             v.notices.push(format!("{other} running builds still use another pool size"));
         }
-        v.load = sys::load().unwrap_or_default();
+        v.load = sys::load().unwrap_or("-".into());
         v.disk_unknown = !sys::MEASURES_DISK && v.now.pressure.first().is_none_or(Option::is_none);
         v.disk_free = sys::disk_free(&self.folder);
 

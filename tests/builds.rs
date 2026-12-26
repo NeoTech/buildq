@@ -638,10 +638,8 @@ fn ctrl_c_on_a_terminal() {
     let null = std::ptr::null_mut();
     assert_eq!(unsafe { libc::openpty(&mut a, &mut b, null, null.cast(), null.cast()) }, 0);
     let (mut term, side) = unsafe { (fs::File::from_raw_fd(a), fs::File::from_raw_fd(b)) };
-    let text = "trap 'echo x >>$DIR/ints; [ $(wc -l <$DIR/ints) -lt 13 ] || exit 3' INT
-        [ -t 0 ] && read -r line && [ \"$line\" = hello ] && touch $DIR/up
-        n=0; while [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done";
-    let mut c = lab.cmd(&["bash", "-c", text]);
+    // Not a trap of the shell: bash 3.2 of macOS does not count each Ctrl-C.
+    let mut c = lab.cmd(&[&system::stand_in().display().to_string(), "ints", "13", "3"]);
     c.stdin(side.try_clone().unwrap()).stdout(side.try_clone().unwrap()).stderr(side);
     unsafe {
         c.pre_exec(|| {

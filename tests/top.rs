@@ -40,11 +40,10 @@ fn buildq(dir: &Path, args: &[&str]) -> Command {
 #[test]
 fn once_shows_builds_and_changes_nothing() {
     let dir = lab("top-once");
-    fs::write(
-        dir.join("config"),
-        "threads = 4\nmax_runs = 1\nmin_free_memory = off\ntop_command = \"echo lane 1; echo nope\"\ntop_filter = lane\n",
-    )
-    .unwrap();
+    // For sh and for cmd.
+    let command = if cfg!(windows) { "echo lane 1& echo nope" } else { "echo lane 1; echo nope" };
+    let settings = "threads = 4\nmax_runs = 1\nmin_free_memory = off\ntop_filter = lane\n";
+    fs::write(dir.join("config"), format!("{settings}top_command = \"{command}\"\n")).unwrap();
     let picture = || {
         let out = buildq(&dir, &["top", "--once"]).output().unwrap();
         assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");

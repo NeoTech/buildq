@@ -258,7 +258,7 @@ Everything above works the same, with these differences:
 |---|---|---|
 | Disk pressure | measured, with a brake | not measured, so there is no brake for the disk. The settings `disk_pressure_*` do nothing |
 | Memory pressure | in percent | Windows says when memory is low (the brake is on) and when there is plenty (builds may grow). Between the two, builds are careful. Of `memory_pressure_high` only `off` counts |
-| Load average | in `buildq top` | not shown; Windows has none |
+| Load average | in `buildq top` | shown as `-`; Windows has none |
 | `memory_max` | the rest goes to swap; when that is full, the build is ended | counts memory and swap together. Windows refuses more, so the compiler reports an error, and buildq says why |
 | `memory_high`, `swap_max` | work | do nothing |
 | `cpu_weight` | 1 to 10000 | Windows knows 9 steps; 100 is the middle one, 50 is step 2 |

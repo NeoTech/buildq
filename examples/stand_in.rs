@@ -7,6 +7,8 @@
 //! - With PEAK in the environment and a compiler as the first argument, it does
 //!   the same as `WRAPPER` in tests/builds.rs.
 //! - The small ones for Windows are in `windows` below.
+//! - `ints N CODE` reads `hello`, then writes a line for each SIGINT, and ends with
+//!   CODE after N of them.
 //! - Anything else sleeps.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
@@ -193,9 +195,36 @@ fn wrap(args: &[String]) -> i32 {
 }
 
 #[cfg(unix)]
+fn ints(most: usize, code: i32) -> ! {
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn count(_: libc::c_int) {
+        SEEN.fetch_add(1, Ordering::SeqCst);
+    }
+    let handler: extern "C" fn(libc::c_int) = count;
+    unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line, "hello\n");
+    fs::write(dir().join("up"), "").unwrap();
+    let mut written = 0;
+    while written < most {
+        if written < SEEN.load(Ordering::SeqCst) {
+            written += 1;
+            let mut f = OpenOptions::new().create(true).append(true).open(dir().join("ints")).unwrap();
+            f.write_all(b"x\n").unwrap();
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    std::process::exit(code)
+}
+
+#[cfg(unix)]
 fn special(args: &[String]) {
-    if args[0] == "server" {
-        assert!(unsafe { libc::setsid() } > 0);
+    match args[0].as_str() {
+        "server" => assert!(unsafe { libc::setsid() } > 0),
+        "ints" => ints(args[1].parse().unwrap(), args[2].parse().unwrap()),
+        _ => {}
     }
 }
 
