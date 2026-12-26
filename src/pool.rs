@@ -1,21 +1,16 @@
 //! The share of one build in the common pool of threads.
 //!
-//! Each build has its own fifo, which speaks the job server protocol of GNU
-//! make: read a byte to start a step, write it back at the end. A byte goes in
-//! only after a thread of the common pool was locked for it. So the bytes can
-//! get lost with the build, but the threads cannot.
+//! Each build has its own job server, in the way of GNU make: take a byte to
+//! start a step, give it back at the end. A byte goes in only after a thread of
+//! the common pool was locked for it. So the bytes can get lost with the build,
+//! but the threads cannot.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::io;
 
 use crate::brake::{self, Brake};
 use crate::config::Config;
 use crate::state::{Phase, Record, Shared};
-use crate::sys;
+use crate::sys::{self, JobServer, Wake, Watch};
 
 /// A thread that a build does not use for this long goes to a build that can.
 const SPARE_MS: u64 = 100;
@@ -23,9 +18,8 @@ const SPARE_MS: u64 = 100;
 const ASK_AGAIN_MS: u64 = 250;
 const ASK_AGAIN_MAX_MS: u64 = 2000;
 
-/// Look at the pool at least this often, even if nothing woke us.
-const TICK_MS: u64 = 1000;
-const TICK_WITHOUT_INOTIFY_MS: u64 = 10;
+/// Look at the pool this often if nothing can wake us.
+const TICK_WITHOUT_WATCH_MS: u64 = 10;
 
 /// How many threads a build may keep while others want more: an equal part of
 /// what the builds that want nothing leave over.
@@ -97,10 +91,8 @@ pub struct Pool<'a> {
     /// Locked threads. The first one is for the step that every build may run
     /// without reading a byte.
     tokens: Vec<usize>,
-    fifo: File,
-    pub fifo_path: PathBuf,
-    inotify: Option<(sys::Inotify, i32)>,
-    catcher: Option<Catcher>,
+    jobs: JobServer,
+    watch: Option<Watch>,
     spare_since: u64,
     offered: bool,
     rest_until: u64,
@@ -109,18 +101,10 @@ pub struct Pool<'a> {
 
 impl<'a> Pool<'a> {
     pub fn new(shared: &'a Shared, slot: usize, record: Record, cfg: &Config) -> io::Result<Self> {
-        let fifo_path = shared.fifo_path(slot);
-        let _ = std::fs::remove_file(&fifo_path);
-        sys::mkfifo(&fifo_path)?;
-        let fifo = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&fifo_path)?;
-        // Without inotify (its user limits can be used up) we look often instead.
-        let inotify = sys::Inotify::new()
-            .and_then(|i| {
-                i.watch(&shared.state_path(), false)?;
-                let w = i.watch(&fifo_path, true)?;
-                Ok((i, w))
-            })
-            .ok();
+        let jobs = JobServer::new(&shared.dir, slot)?;
+        // Without a watch (the user limits of inotify can be used up) we look
+        // often instead.
+        let watch = Watch::new(&shared.state_path(), &jobs).ok();
         Ok(Pool {
             shared,
             slot,
@@ -128,10 +112,8 @@ impl<'a> Pool<'a> {
             brake: Brake::new(cfg.pressure, false, 0),
             record,
             tokens: Vec::new(),
-            fifo,
-            fifo_path,
-            inotify,
-            catcher: None,
+            jobs,
+            watch,
             spare_since: 0,
             offered: false,
             rest_until: 0,
@@ -143,25 +125,27 @@ impl<'a> Pool<'a> {
         &self.record
     }
 
-    /// Descriptors to wait for. -1 is allowed in poll.
-    pub fn fds(&self) -> [RawFd; 2] {
-        [
-            self.inotify.as_ref().map_or(-1, |(i, _)| i.as_raw_fd()),
-            self.catcher.as_ref().map_or(-1, |c| c.caught.as_raw_fd()),
-        ]
+    /// The value of `--jobserver-auth` for the build.
+    pub fn auth(&self) -> String {
+        self.jobs.auth()
+    }
+
+    /// What to wait for.
+    pub fn wakes(&self) -> [Wake; 2] {
+        [self.watch.as_ref().map_or(Wake::NEVER, Watch::wake), self.jobs.wake()]
     }
 
     pub fn tick(&self) -> u64 {
-        if self.inotify.is_some() {
-            TICK_MS
+        if self.watch.is_some() {
+            Watch::TICK_MS
         } else {
-            TICK_WITHOUT_INOTIFY_MS
+            TICK_WITHOUT_WATCH_MS
         }
     }
 
     /// Empty the event queue. Do it before you look at the state.
     pub fn drain_events(&mut self) {
-        let touched = self.inotify.as_ref().is_some_and(|(i, w)| i.drain(*w));
+        let touched = self.watch.as_ref().is_some_and(Watch::drain);
         if touched {
             self.spare_since = sys::now_ms();
         }
@@ -197,7 +181,7 @@ impl<'a> Pool<'a> {
         self.record.hungry = false;
         let now = sys::now_ms();
         self.record.since = now;
-        let first = brake::read(&self.cfg.pressure_dir);
+        let first = brake::read(self.cfg.pressure_dir.as_deref());
         let on = self.shared.others(Some(self.slot)).iter().any(|(_, r)| r.braked);
         self.brake = Brake::new(self.cfg.pressure, on, now);
         self.brake.update(now, first);
@@ -209,7 +193,7 @@ impl<'a> Pool<'a> {
     fn give_back(&mut self, bytes: usize) {
         for _ in 0..bytes {
             // The build may be faster than we are and read the byte itself.
-            if !matches!((&self.fifo).read(&mut [0]), Ok(1)) {
+            if !self.jobs.take() {
                 return;
             }
             self.drop_token();
@@ -232,7 +216,7 @@ impl<'a> Pool<'a> {
         let (threads, cap) = (self.cfg.threads, self.cfg.per_run);
         let begin = sys::now_ms();
         if self.brake.due(begin) {
-            self.brake.update(begin, brake::read(&self.cfg.pressure_dir));
+            self.brake.update(begin, brake::read(self.cfg.pressure_dir.as_deref()));
         }
         if self.brake.active() {
             wait = wait.min(brake::SAMPLE_MS);
@@ -240,13 +224,13 @@ impl<'a> Pool<'a> {
         // The pool became smaller: move our locks below its new size. What finds
         // no place there is too much, and goes when its step has ended.
         while self.tokens.iter().any(|t| *t >= threads) && self.shared.move_token(threads, &mut self.tokens) {}
-        let mut caught = self.catcher.as_mut().map_or(0, Catcher::collect);
+        let mut caught = self.jobs.caught();
         // Each turn changes something or ends the loop; the limit is a safety net.
         for _ in 0..4 * threads.max(self.tokens.len()) + 4 {
             let others = self.shared.others(Some(self.slot));
             let share = fair_share(threads, &others);
             let now = sys::now_ms();
-            let unread = sys::unread(&self.fifo);
+            let unread = self.jobs.unread();
             let held = self.tokens.len();
             let growth_wait = self.brake.growth_wait(held, cap, now);
             let view = View {
@@ -270,7 +254,7 @@ impl<'a> Pool<'a> {
                 if matches!(step, Step::Catch(_) | Step::Shrink(_)) {
                     self.drop_token();
                 } else {
-                    let _ = (&self.fifo).write(b"+");
+                    let _ = self.jobs.put();
                 }
                 continue;
             }
@@ -289,7 +273,7 @@ impl<'a> Pool<'a> {
                 }
                 Step::Grow => {
                     if let Some(t) = self.shared.take_token(threads, &self.tokens) {
-                        if matches!((&self.fifo).write(b"+"), Ok(1)) {
+                        if self.jobs.put() {
                             self.tokens.push(t);
                             self.spare_since = now;
                             self.offered = true;
@@ -299,7 +283,7 @@ impl<'a> Pool<'a> {
                         self.shared.drop_token(t);
                     }
                 }
-                Step::Catch(n) => self.catch(n),
+                Step::Catch(n) => self.jobs.catch(n),
                 Step::Yield => {
                     self.give_back(1);
                     self.offered = false;
@@ -330,63 +314,6 @@ impl<'a> Pool<'a> {
             return wait;
         }
         1
-    }
-
-    fn catch(&mut self, bytes: usize) {
-        if self.catcher.is_none() {
-            self.catcher = Catcher::new(&self.fifo_path).ok();
-        }
-        if let Some(c) = &mut self.catcher {
-            c.ask(bytes);
-        }
-    }
-}
-
-/// Threads that each read one byte from the fifo when asked.
-///
-/// A busy build has readers that sleep on the fifo, and the kernel hands a byte
-/// that comes back to the sleeper that came first. We would never see it. So we
-/// must be in that line too, and more than once: after each byte the build gets
-/// in line again.
-struct Catcher {
-    ask: File,
-    caught: File,
-    asked: usize,
-}
-
-const CATCHERS: usize = 4;
-
-impl Catcher {
-    fn new(fifo: &std::path::Path) -> io::Result<Catcher> {
-        let fifo = Arc::new(OpenOptions::new().read(true).write(true).open(fifo)?);
-        let (wanted, ask) = sys::pipe()?;
-        let (caught, tell) = sys::pipe()?;
-        let (wanted, tell) = (Arc::new(wanted), Arc::new(tell));
-        for _ in 0..CATCHERS {
-            let (fifo, wanted, tell) = (fifo.clone(), wanted.clone(), tell.clone());
-            std::thread::Builder::new().name("catcher".into()).stack_size(64 << 10).spawn(move || {
-                let mut b = [0u8; 1];
-                while (&*wanted).read_exact(&mut b).is_ok()
-                    && (&*fifo).read_exact(&mut b).is_ok()
-                    && (&*tell).write_all(&b).is_ok()
-                {}
-            })?;
-        }
-        Ok(Catcher { ask, caught, asked: 0 })
-    }
-
-    fn ask(&mut self, bytes: usize) {
-        while self.asked < bytes.min(CATCHERS) && self.ask.write_all(b"?").is_ok() {
-            self.asked += 1;
-        }
-    }
-
-    /// How many bytes the threads have caught.
-    fn collect(&mut self) -> usize {
-        let n = sys::unread(&self.caught).min(self.asked);
-        let read = (0..n).take_while(|_| self.caught.read_exact(&mut [0]).is_ok()).count();
-        self.asked -= read;
-        read
     }
 }
 

@@ -6,9 +6,8 @@
 //! kernel drops a lock when its process is gone, however it died, so a dead
 //! build can never keep a place or a thread.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -124,16 +123,9 @@ impl Drop for Guard<'_> {
 impl Shared {
     pub fn open(dir: &Path) -> Result<Shared, String> {
         let fail = |what: &Path, e: io::Error| format!("cannot use {}: {e}", what.display());
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| fail(dir, e))?;
+        sys::private_folder(dir).map_err(|e| fail(dir, e))?;
         let path = dir.join("state");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| fail(&path, e))?;
+        let file = sys::open_shared(&path).map_err(|e| fail(&path, e))?;
         // Find out now if this file system knows these locks.
         sys::try_lock(&file, MUTEX - 1).and_then(|_| sys::unlock(&file, MUTEX - 1)).map_err(|e| fail(&path, e))?;
         Ok(Shared { file, dir: dir.to_path_buf() })
@@ -147,10 +139,6 @@ impl Shared {
 
     pub fn state_path(&self) -> PathBuf {
         self.dir.join("state")
-    }
-
-    pub fn fifo_path(&self, slot: usize) -> PathBuf {
-        self.dir.join(format!("fifo-{slot}"))
     }
 
     pub fn command_path(&self, slot: usize) -> PathBuf {
@@ -190,11 +178,11 @@ impl Shared {
             }
             let mut b = [0u8; 8];
             // A new file is shorter than this: then the number is 0.
-            let seq = match self.file.read_exact_at(&mut b, SEQ_AT) {
-                Ok(()) => u64::from_le_bytes(b),
-                Err(_) => 0,
+            let seq = match sys::read_at(&self.file, &mut b, SEQ_AT) {
+                Ok(8) => u64::from_le_bytes(b),
+                _ => 0,
             };
-            self.file.write_all_at(&seq.wrapping_add(1).to_le_bytes(), SEQ_AT)?;
+            sys::write_all_at(&self.file, &seq.wrapping_add(1).to_le_bytes(), SEQ_AT)?;
             let rec = Record {
                 phase: Phase::Waiting,
                 first,
@@ -213,13 +201,13 @@ impl Shared {
     /// Only the owner of a record writes it. The write also wakes all others,
     /// because they watch the file.
     pub fn write(&self, slot: usize, r: &Record) -> io::Result<()> {
-        self.file.write_all_at(&r.encode(), TABLE_AT + (slot * REC) as u64)
+        sys::write_all_at(&self.file, &r.encode(), TABLE_AT + (slot * REC) as u64)
     }
 
     /// Free the place before our process ends.
     pub fn leave(&self, slot: usize) {
         let _ = self.write(slot, &Record::default());
-        let _ = std::fs::remove_file(self.fifo_path(slot));
+        sys::remove_job_server(&self.dir, slot);
         let _ = std::fs::remove_file(self.command_path(slot));
     }
 
@@ -228,7 +216,7 @@ impl Shared {
         let mut table = vec![0u8; SLOTS * REC];
         let mut have = 0;
         while let Some(rest) = table.get_mut(have..).filter(|r| !r.is_empty()) {
-            match self.file.read_at(rest, TABLE_AT + have as u64) {
+            match sys::read_at(&self.file, rest, TABLE_AT + have as u64) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => have += n,
             }

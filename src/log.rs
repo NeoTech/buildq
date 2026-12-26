@@ -1,12 +1,10 @@
 //! The run log: one line for each build that ran.
 
-use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::sys::Exit;
+use crate::sys::{open_log, Exit};
 
 /// The log moves to `<name>.1` at this size, so two files are the most.
 const FULL: u64 = 4 << 20;
@@ -39,7 +37,7 @@ pub fn append(
         dir.unwrap_or_default(),
     );
     // One write in append mode: lines of two builds do not mix.
-    OpenOptions::new().append(true).create(true).mode(0o600).open(path)?.write_all(line.as_bytes())
+    open_log(path)?.write_all(line.as_bytes())
 }
 
 /// Seconds since 1970 as a date (method: H. Hinnant, "chrono-compatible

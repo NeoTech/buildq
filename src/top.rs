@@ -5,10 +5,8 @@
 //! processes at most each two seconds, and only while a build runs.
 
 use std::collections::VecDeque;
-use std::io::{IsTerminal, Read};
-use std::os::fd::AsRawFd;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,14 +19,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Sparkline, Table};
 use ratatui::{Frame, Terminal};
 
-use crate::brake::Limits;
+use crate::brake::{Limits, Pressure};
 use crate::config::{environment, fixed_by, Config};
 use crate::panel::{After, Panel};
 use crate::run::gib;
 use crate::settings::{self, Live};
 use crate::snapshot::{self, clean, Build, Finished, Snapshot, Steps};
 use crate::status::{marks, percent};
-use crate::sys::{self, Exit};
+use crate::sys::{self, Exit, Stops};
 
 const REFRESH: Duration = Duration::from_secs(1);
 const SCAN: Duration = Duration::from_secs(2);
@@ -66,6 +64,8 @@ struct View {
     message: String,
     load: String,
     disk_free: Option<u64>,
+    /// This system never tells the pressure on the disk.
+    disk_unknown: bool,
     thread_bars: VecDeque<u64>,
     /// In tenths of a percent.
     disk_bars: VecDeque<u64>,
@@ -171,10 +171,7 @@ impl View {
         let [disk, memory] = self.now.pressure;
         let braked = self.now.builds.iter().any(|b| b.braked);
         let [disk_limits, memory_limits] = self.pressure;
-        let over = |r: Option<crate::brake::Reading>, l: Option<Limits>| match (r, l) {
-            (Some(r), Some(l)) => r.avg10 >= l.low,
-            _ => false,
-        };
+        let over = |p: Option<Pressure>, l: Option<Limits>| matches!((p, l), (Some(p), Some(l)) if p.above_low(l));
         let brake = match self.pressure {
             _ if disk.is_none() && memory.is_none() => Span::styled("no brake: the kernel measures no pressure", DIM),
             [None, None] => Span::styled("brake switched off", DIM),
@@ -186,15 +183,25 @@ impl View {
                     // The brake sees a sudden load before the average does.
                     (false, false) => "sudden pressure",
                 };
-                Span::styled(format!("BRAKE ON: {why} ({})", marks(limits)), BOLD.fg(Color::Red))
+                Span::styled(format!("BRAKE ON: {why} ({})", marks(limits, memory)), BOLD.fg(Color::Red))
             }
-            limits => Span::styled(format!("brake off ({})", marks(limits)), Style::new().fg(Color::Green)),
+            limits => Span::styled(format!("brake off ({})", marks(limits, memory)), Style::new().fg(Color::Green)),
         };
-        let some = disk.map_or("-".into(), |r| format!("{:.1}%", r.some10));
-        let hot = |r: Option<crate::brake::Reading>, l: Option<Limits>| match (r, l) {
-            (Some(r), Some(l)) if r.avg10 >= l.high => BOLD.fg(Color::Red),
-            (Some(r), Some(l)) if r.avg10 >= l.low => BOLD.fg(Color::Yellow),
+        let some = disk.and_then(Pressure::stall).map_or("-".into(), |r| format!("{:.1}%", r.some10));
+        let hot = |p: Option<Pressure>, l: Option<Limits>| match (p, l) {
+            (Some(p), Some(l)) if p.above_high(l) => BOLD.fg(Color::Red),
+            (Some(p), Some(l)) if p.above_low(l) => BOLD.fg(Color::Yellow),
             _ => BOLD,
+        };
+        let disk_pressure = if self.disk_unknown {
+            vec![Span::styled("disk pressure not measured on this system", DIM)]
+        } else {
+            vec![
+                Span::raw("disk pressure some "),
+                bold(some),
+                Span::raw(" full "),
+                Span::styled(percent(disk), hot(disk, disk_limits)),
+            ]
         };
         let mut lines = Vec::new();
         if self.paused {
@@ -218,18 +225,19 @@ impl View {
                 Span::raw("load "),
                 bold(self.load.clone()),
             ]),
-            Line::from(vec![
-                Span::raw("memory free "),
-                bold(self.now.free.map_or("-".into(), gib)),
-                gap(),
-                Span::raw("disk free "),
-                bold(self.disk_free.map_or("-".into(), gib)),
-                gap(),
-                Span::raw("disk pressure some "),
-                bold(some),
-                Span::raw(" full "),
-                Span::styled(percent(disk), hot(disk, disk_limits)),
-            ]),
+            Line::from(
+                [
+                    Span::raw("memory free "),
+                    bold(self.now.free.map_or("-".into(), gib)),
+                    gap(),
+                    Span::raw("disk free "),
+                    bold(self.disk_free.map_or("-".into(), gib)),
+                    gap(),
+                ]
+                .into_iter()
+                .chain(disk_pressure)
+                .collect::<Vec<_>>(),
+            ),
             Line::from(vec![
                 brake,
                 gap(),
@@ -357,7 +365,9 @@ impl View {
         if area.is_empty() {
             return;
         }
-        let [left, right]: [Rect; 2] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(area);
+        // An empty chart would look like a disk without work.
+        let right = if self.disk_unknown { Constraint::Length(0) } else { Constraint::Fill(1) };
+        let [left, right]: [Rect; 2] = Layout::horizontal([Constraint::Fill(1), right]).areas(area);
         let chart = |f: &mut Frame, area: Rect, bars: &VecDeque<u64>, top: u64, title: String, color| {
             let width = usize::from(area.width).saturating_sub(if low { 0 } else { 2 });
             let shown: Vec<u64> = bars.iter().skip(bars.len().saturating_sub(width)).copied().collect();
@@ -372,6 +382,9 @@ impl View {
         };
         let span = |area: Rect| age(u64::from(area.width.saturating_sub(2)) * BAR.as_secs());
         chart(f, left, &self.thread_bars, self.pool as u64, format!(" Threads, {} ", span(left)), Color::Green);
+        if self.disk_unknown {
+            return;
+        }
         // At least to the mark of the brake, so that a small value looks small.
         let most = self.disk_bars.iter().copied().max().unwrap_or(0);
         let high = self.pressure[0].map_or(200, |l| (l.high * 10.0) as u64);
@@ -514,7 +527,7 @@ impl Collector {
     fn new(cfg: &Config, error: Option<&str>, live: bool) -> Self {
         let view = View {
             log_off: cfg.log.is_none(),
-            home: std::env::var("HOME").unwrap_or_default().trim_end_matches('/').into(),
+            home: sys::home(&environment).unwrap_or_default().to_string_lossy().trim_end_matches('/').into(),
             extra: cfg.top_command.as_ref().map(|c| (cut(&clean(c), 60), vec!["...".into()])),
             live,
             ..View::default()
@@ -548,9 +561,8 @@ impl Collector {
         if other > 0 {
             v.notices.push(format!("{other} running builds still use another pool size"));
         }
-        v.load = std::fs::read_to_string("/proc/loadavg")
-            .map(|t| t.split(' ').take(3).collect::<Vec<_>>().join(" "))
-            .unwrap_or_default();
+        v.load = sys::load().unwrap_or_default();
+        v.disk_unknown = !sys::MEASURES_DISK && v.now.pressure.first().is_none_or(Option::is_none);
         v.disk_free = sys::disk_free(&self.folder);
 
         // Which steps run: the costly part, so not each time.
@@ -577,7 +589,8 @@ impl Collector {
             }
         }
 
-        let disk = v.now.pressure.first().copied().flatten().map_or(0, |r| (r.avg10 * 10.0) as u64);
+        let disk =
+            v.now.pressure.first().copied().flatten().and_then(Pressure::stall).map_or(0, |r| (r.avg10 * 10.0) as u64);
         let new_bar = self.bar_since.is_none_or(|t| t.elapsed() >= BAR);
         if new_bar {
             self.bar_since = Some(Instant::now());
@@ -648,38 +661,12 @@ impl Collector {
     }
 }
 
-/// Run the command of the user, but not longer than the limit. Its whole process
-/// group ends with it.
+/// Run the command of the user, but not longer than the limit.
 fn run_extra(command: &str, filter: &str, limit: Duration, stop: &AtomicBool) -> Vec<String> {
-    let mut c = Command::new("sh");
-    c.args(["-c", command]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    sys::prepare_helper(&mut c);
-    let mut child = match c.spawn() {
-        Ok(c) => c,
+    let (bytes, late) = match sys::capture(command, limit, stop, COMMAND_BYTES) {
+        Ok(got) => got,
         Err(e) => return vec![format!("cannot run it: {e}")],
     };
-    let begin = Instant::now();
-    let mut bytes = Vec::new();
-    let mut late = true;
-    if let Some(mut out) = child.stdout.take() {
-        let mut buf = [0u8; 4096];
-        while begin.elapsed() < limit && !stop.load(Ordering::Relaxed) {
-            let [ready] = sys::poll([out.as_raw_fd()], 100);
-            if !ready {
-                continue;
-            }
-            match out.read(&mut buf) {
-                Ok(n) if n > 0 && bytes.len() < COMMAND_BYTES => bytes.extend(buf.iter().take(n)),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                _ => {
-                    late = false;
-                    break;
-                }
-            }
-        }
-    }
-    sys::kill_group(child.id());
-    let _ = child.wait();
     let text = String::from_utf8_lossy(&bytes);
     // Clean before the filter, so that colour does not hide a line from it.
     let mut lines: Vec<String> =
@@ -782,17 +769,13 @@ pub fn watch(cfg: &Config, error: Option<&str>) -> Result<Exit, String> {
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return Err("top needs a terminal; use `buildq top --once`".into());
     }
-    let signals = sys::Signals::take().map_err(|e| format!("signals: {e}"))?;
+    let stops = Stops::take().map_err(|e| format!("signals: {e}"))?;
     // Without its terminal, the library that reads the keys never comes back and uses a whole
     // processor, and we would not see a signal. So another thread ends the program then.
-    let gone = || {
-        sys::wait_for_hangup(std::io::stdin().as_raw_fd());
-        std::process::exit(128 + libc::SIGHUP);
-    };
-    std::thread::Builder::new().name("hangup".into()).spawn(gone).map_err(|e| format!("cannot start a thread: {e}"))?;
+    sys::end_with_terminal().map_err(|e| format!("cannot start a thread: {e}"))?;
     // This also makes a panic restore the terminal before it prints.
     let mut terminal = ratatui::try_init().map_err(|e| format!("cannot use the terminal: {e}"))?;
-    let result = watch_loop(cfg, error, &signals, &mut terminal);
+    let result = watch_loop(cfg, error, &stops, &mut terminal);
     ratatui::restore();
     result
 }
@@ -800,7 +783,7 @@ pub fn watch(cfg: &Config, error: Option<&str>) -> Result<Exit, String> {
 fn watch_loop(
     cfg: &Config,
     error: Option<&str>,
-    signals: &sys::Signals,
+    stops: &Stops,
     terminal: &mut ratatui::DefaultTerminal,
 ) -> Result<Exit, String> {
     let fail = |e: std::io::Error| format!("terminal: {e}");
@@ -829,10 +812,8 @@ fn watch_loop(
                 panic!("a test asked for this");
             }
         }
-        while let Some(s) = signals.next() {
-            if sys::asks_to_stop(s.number) {
-                return Ok(Exit::Signal(s.number));
-            }
+        if let Some(exit) = stops.asked() {
+            return Ok(exit);
         }
         let wait = next.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
         if !event::poll(wait).map_err(fail)? {
@@ -842,7 +823,7 @@ fn watch_loop(
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
                 if ctrl_c || collector.key(k.code) {
-                    return Ok(Exit::Code(0));
+                    return Ok(Exit::with(0));
                 }
                 // Show the new state at once.
                 next = Instant::now();
@@ -857,14 +838,14 @@ fn watch_loop(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::brake::Reading;
+    use crate::brake::{Level, Reading};
 
     fn build(pid: i32, running: bool, folder: &str, command: &str) -> Build {
         Build { pid, running, threads: 3, age: 75, folder: folder.into(), command: command.into(), ..Build::default() }
     }
 
     fn view(runs: usize, waits: usize) -> View {
-        let r = Reading { avg10: 2.5, total: 1, some10: 4.0 };
+        let r = Pressure::Stall(Reading { avg10: 2.5, total: 1, some10: 4.0 });
         let mut builds: Vec<_> =
             (0..runs).map(|i| build(i as i32 + 1, true, &format!("/h/me/run{i}"), "cargo test")).collect();
         builds.extend((0..waits).map(|i| build(i as i32 + 100, false, &format!("/h/me/wait{i}"), "cargo build")));
@@ -1014,10 +995,28 @@ mod tests {
     fn the_brake_says_why() {
         let mut v = view(1, 0);
         v.now.builds.iter_mut().for_each(|b| b.braked = true);
-        v.now.pressure = [Some(Reading { avg10: 44.0, total: 0, some10: 60.0 }), None];
+        v.now.pressure = [Some(Pressure::Stall(Reading { avg10: 44.0, total: 0, some10: 60.0 })), None];
         has(&at(&v, 80, 15), &["BRAKE ON: disk pressure", "some 60.0%", "3/1", "braked"]);
-        v.now.pressure = [Some(Reading { avg10: 0.0, total: 0, some10: 0.0 }); 2];
+        v.now.pressure = [Some(Pressure::Stall(Reading { avg10: 0.0, total: 0, some10: 0.0 })); 2];
         has(&at(&v, 80, 15), &["BRAKE ON: sudden pressure"]);
+    }
+
+    #[test]
+    fn a_system_with_levels_and_without_disk_pressure_says_so() {
+        let mut v = view(1, 0);
+        v.disk_unknown = true;
+        for (level, want) in [
+            (Level::Normal, "memory pressure normal"),
+            (Level::Warning, "memory pressure warning"),
+            (Level::Critical, "memory pressure critical"),
+        ] {
+            v.now.pressure = [None, Some(Pressure::Level(level))];
+            let t = at(&v, 140, 50);
+            has(&t, &["disk pressure not measured on this system", "on while the memory level is critical", want]);
+            assert!(!t.contains("Disk pressure") && !t.contains('%'), "{t}");
+        }
+        v.now.builds.iter_mut().for_each(|b| b.braked = true);
+        has(&at(&v, 140, 50), &["BRAKE ON: memory pressure"]);
     }
 
     #[test]
