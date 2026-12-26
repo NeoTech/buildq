@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -382,6 +383,18 @@ impl Catcher {
 pub(super) const FORWARD: [i32; 6] =
     [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGUSR1, libc::SIGUSR2];
 
+/// Who sent a signal.
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)] // Linux always knows; macOS never says that it was the terminal.
+pub(super) enum Sender {
+    /// Somebody with kill(). It reached one process, so pass it on.
+    Process,
+    /// Ctrl-C and the like. The terminal gives it to the command by itself.
+    Terminal,
+    /// One of the two. See `Both`.
+    Unknown,
+}
+
 /// Signals of FORWARD that ask the build to stop.
 fn asks_to_stop(sig: i32) -> bool {
     matches!(sig, libc::SIGINT | libc::SIGTERM | libc::SIGHUP | libc::SIGQUIT)
@@ -541,7 +554,7 @@ const GRACE: Duration = Duration::from_secs(2);
 /// killed, the other one cleans up: no compiler runs on without its locks.
 pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result<Exit, String> {
     let signals = Signals::take().map_err(|e| format!("signals: {e}"))?;
-    let (life, hold) = pipe().map_err(|e| format!("pipe: {e}"))?;
+    let (life, hold) = UnixStream::pair().map_err(|e| format!("socket: {e}"))?;
     let family = Family::new();
     let keeper = match signals.fork() {
         Ok(Fork::Parent(pid)) => pid,
@@ -556,6 +569,7 @@ pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result
                 bounds: None,
                 told_to_stop: false,
                 last: None,
+                both: Both::default(),
             };
             let exit = build(&mut guard).unwrap_or_else(|e| {
                 say(&e);
@@ -567,13 +581,24 @@ pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result
     };
     family.add(keeper);
     drop(life);
+    let mut keeper_talks = true;
     loop {
-        poll([signals.wake().0], 60_000);
+        let [_, asks] = poll([signals.wake().0, if keeper_talks { hold.as_raw_fd() } else { -1 }], 60_000);
+        let asks = asks && {
+            keeper_talks = matches!((&hold).read(&mut [0; 16]), Ok(n) if n > 0);
+            keeper_talks
+        };
         while let Some(s) = signals.next() {
-            // The terminal tells the whole group itself.
-            if s.number != libc::SIGCHLD && s.from_process {
-                kill(keeper, s.number);
+            match s.from {
+                _ if s.number == libc::SIGCHLD => {}
+                Sender::Process => kill(keeper, s.number),
+                Sender::Terminal => {}
+                Sender::Unknown => drop((&hold).write(&[s.number as u8])),
             }
+        }
+        if asks {
+            // Only now: all our signals are on their way before the answer.
+            let _ = (&hold).write(&[ASK]);
         }
         loop {
             match reap() {
@@ -596,21 +621,94 @@ pub fn guarded(build: impl FnOnce(&mut Guard) -> Result<Exit, String>) -> Result
 /// front, and the command.
 pub struct Guard {
     signals: Signals,
-    /// Closes when the front is gone.
-    front: File,
+    /// Says which signals of an unknown sender the front got, and closes when the
+    /// front is gone.
+    front: UnixStream,
     front_gone: bool,
     family: Family,
     command: i32,
     bounds: Option<Bounds>,
     told_to_stop: bool,
     last: Option<(i32, Instant)>,
+    both: Both,
+}
+
+/// Finds out if a signal of an unknown sender was from the terminal.
+///
+/// The terminal sends it to the whole group: to the front, to us and to the
+/// command. kill() reaches only one of the two, and then we must pass it on. The
+/// front tells us what it got. If it says nothing, we ask: it then looks at its
+/// signals first and answers after that. So it does not matter how slow it is.
+#[derive(Default)]
+struct Both(Vec<Lone>);
+
+struct Lone {
+    number: i32,
+    reached: Reached,
+    at: Instant,
+    /// We asked the front about it.
+    asked: bool,
+    /// The front answered, and did not have it.
+    sure: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Reached {
+    Front,
+    Keeper,
+}
+
+/// The question to the front, and the answer. No signal has this number.
+const ASK: u8 = 0;
+
+impl Both {
+    /// The kernel needs a moment to give a signal to all processes of a group.
+    const WAIT: Duration = Duration::from_millis(200);
+
+    fn add(&mut self, number: i32, reached: Reached, at: Instant) {
+        // The other one got it as well: the terminal, so the command has it.
+        match self.0.iter().position(|l| l.number == number && l.reached != reached) {
+            Some(i) => drop(self.0.remove(i)),
+            None => self.0.push(Lone { number, reached, at, asked: false, sure: false }),
+        }
+    }
+
+    /// Must we ask the front now?
+    fn ask(&mut self, now: Instant) -> bool {
+        let old = |l: &&mut Lone| l.reached == Reached::Keeper && !l.asked && now.duration_since(l.at) >= Self::WAIT;
+        self.0.iter_mut().filter(old).map(|l| l.asked = true).count() > 0
+    }
+
+    fn answered(&mut self) {
+        self.0.iter_mut().for_each(|l| l.sure |= l.asked);
+    }
+
+    /// One that only one of the two got. Look at our own signals before.
+    fn alone(&mut self, now: Instant) -> Option<i32> {
+        let lone = |l: &Lone| l.sure || l.reached == Reached::Front && now.duration_since(l.at) >= Self::WAIT;
+        let i = self.0.iter().position(lone)?;
+        Some(self.0.remove(i).number)
+    }
 }
 
 impl Guard {
     /// Wait until something happens, but not longer than this.
     pub fn wait(&mut self, [a, b]: [Wake; 2], ms: u64) {
-        let [_, gone, ..] = poll([self.signals.wake().0, self.front.as_raw_fd(), a.0, b.0], ms);
-        self.front_gone |= gone;
+        let ms = if self.both.0.is_empty() { ms } else { ms.min(50) };
+        let [_, news, ..] = poll([self.signals.wake().0, self.front.as_raw_fd(), a.0, b.0], ms);
+        if news && !self.front_gone {
+            let mut numbers = [0u8; 16];
+            match self.front.read(&mut numbers) {
+                Ok(n) if n > 0 => {
+                    let now = Instant::now();
+                    numbers.iter().take(n).for_each(|s| match *s {
+                        ASK => self.both.answered(),
+                        s => self.both.add(i32::from(s), Reached::Front, now),
+                    });
+                }
+                _ => self.front_gone = true,
+            }
+        }
     }
 
     /// While no command runs: how to end, if we should give up.
@@ -618,6 +716,9 @@ impl Guard {
         self.wait([Wake::NEVER; 2], 0);
         if self.front_gone {
             return Some(Exit(How::Signal(libc::SIGKILL)));
+        }
+        if let Some(l) = self.both.0.first() {
+            return Some(Exit(How::Signal(l.number)));
         }
         let signals = std::iter::from_fn(|| self.signals.next());
         { signals }.find(|s| s.number != libc::SIGCHLD).map(|s| Exit(How::Signal(s.number)))
@@ -657,10 +758,21 @@ impl Guard {
             // `kill` to the whole group reaches us twice: directly and through
             // the front. Pass it on once.
             let again = self.last.is_some_and(|(n, t)| n == s.number && t.elapsed().as_millis() < 200);
-            if s.from_process && !again {
+            if s.from == Sender::Unknown {
+                self.both.add(s.number, Reached::Keeper, Instant::now());
+            }
+            if s.from == Sender::Process && !again {
                 self.last = Some((s.number, Instant::now()));
                 kill(self.command, s.number);
             }
+        }
+        self.told_to_stop |= self.both.0.iter().any(|l| asks_to_stop(l.number));
+        let now = Instant::now();
+        if self.both.ask(now) {
+            let _ = (&self.front).write(&[ASK]);
+        }
+        while let Some(number) = self.both.alone(now) {
+            kill(self.command, number);
         }
         while let Ok(Some((pid, exit))) = reap() {
             if pid == self.command {
@@ -751,6 +863,36 @@ mod tests {
             .collect();
         std::fs::remove_dir_all(dir).unwrap();
         lost
+    }
+
+    #[test]
+    fn a_signal_for_both_is_from_the_terminal() {
+        let begin = Instant::now();
+        let late = begin + Both::WAIT;
+        let int = libc::SIGINT;
+        let mut b = Both::default();
+        // Both got it, in any order, and however late the other one is.
+        for (one, other) in [(Reached::Front, Reached::Keeper), (Reached::Keeper, Reached::Front)] {
+            b.add(int, one, begin);
+            assert!(b.alone(begin).is_none() && !b.ask(begin));
+            b.ask(late);
+            b.add(int, other, late);
+            b.answered();
+            assert_eq!(b.alone(late), None);
+        }
+        // Only we have it: that is sure when the front has answered.
+        b.add(int, Reached::Keeper, begin);
+        assert!(b.ask(late) && !b.ask(late));
+        assert_eq!(b.alone(late + Both::WAIT * 100), None);
+        b.answered();
+        assert_eq!((b.alone(late), b.alone(late)), (Some(int), None));
+        // Only the front has it.
+        b.add(int, Reached::Front, begin);
+        assert_eq!((b.alone(begin), b.alone(late), b.alone(late)), (None, Some(int), None));
+        // An answer says nothing about one that came after the question.
+        b.add(int, Reached::Keeper, late);
+        b.answered();
+        assert_eq!(b.alone(late), None);
     }
 
     #[test]
