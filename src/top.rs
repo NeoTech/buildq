@@ -111,7 +111,7 @@ fn short(command: &str, home: &str) -> String {
         };
     }
     let (word, after) = rest.split_once(' ').map_or((rest, None), |(w, a)| (w, Some(a)));
-    let program = word.rsplit('/').next().filter(|p| !p.is_empty()).unwrap_or(word);
+    let program = word.rsplit(std::path::is_separator).next().filter(|p| !p.is_empty()).unwrap_or(word);
     tilde(&after.map_or(program.into(), |a| format!("{program} {a}")), home)
 }
 
@@ -527,7 +527,11 @@ impl Collector {
     fn new(cfg: &Config, error: Option<&str>, live: bool) -> Self {
         let view = View {
             log_off: cfg.log.is_none(),
-            home: sys::home(&environment).unwrap_or_default().to_string_lossy().trim_end_matches('/').into(),
+            home: sys::home(&environment)
+                .unwrap_or_default()
+                .to_string_lossy()
+                .trim_end_matches(std::path::is_separator)
+                .into(),
             extra: cfg.top_command.as_ref().map(|c| (cut(&clean(c), 60), vec!["...".into()])),
             live,
             ..View::default()

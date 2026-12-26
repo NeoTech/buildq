@@ -6,7 +6,6 @@
 //! kernel drops a lock when its process is gone, however it died, so a dead
 //! build can never keep a place or a thread.
 
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -106,7 +105,7 @@ pub fn key_hash(key: &str) -> u64 {
 }
 
 pub struct Shared {
-    file: File,
+    file: sys::LockFile,
     pub dir: PathBuf,
 }
 
@@ -133,7 +132,7 @@ impl Shared {
 
     /// Only to look: changes nothing. None when nobody has used the folder yet.
     pub fn look(dir: &Path) -> Option<Shared> {
-        let file = File::open(dir.join("state")).ok()?;
+        let file = sys::open_to_look(&dir.join("state")).ok()?;
         Some(Shared { file, dir: dir.to_path_buf() })
     }
 

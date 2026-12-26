@@ -1,16 +1,18 @@
 //! For the tests only: a stand-in for a build, where the shell of the system
-//! cannot do what tests/builds.rs needs (bash on macOS is version 3.2).
+//! cannot do what tests/builds.rs needs (bash on macOS is version 3.2, and
+//! Windows has none).
 //!
 //! - `steps NAME STEPS PEAK [WAIT]` does the same as `STEPS` in tests/builds.rs.
 //! - `server` makes its own session, as a server does, and sleeps.
+//! - With PEAK in the environment and a compiler as the first argument, it does
+//!   the same as `WRAPPER` in tests/builds.rs.
+//! - The small ones for Windows are in `windows` below.
 //! - Anything else sleeps.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -89,13 +91,7 @@ fn steps(args: &[String]) {
     });
     let wait: f64 = args.get(3).map_or(0.1, |w| w.parse().unwrap());
     let flags = std::env::var("CARGO_MAKEFLAGS").unwrap();
-    let pipe = flags.rsplit("fifo:").next().unwrap();
-    let mut open = OpenOptions::new();
-    open.read(true).write(true);
-    if wait < 1.0 {
-        open.custom_flags(libc::O_NONBLOCK);
-    }
-    let pipe = Arc::new(open.open(pipe).unwrap());
+    let jobs = Arc::new(Jobs::open(flags.rsplit("--jobserver-auth=").next().unwrap()));
     let mut all = Vec::new();
     let own = work.clone();
     all.push(std::thread::spawn(move || {
@@ -106,35 +102,183 @@ fn steps(args: &[String]) {
     // Like cargo, it does not wait for a byte when no work is left.
     let last = dir().join(format!("{}.{}", work.name, work.steps - 1));
     while !last.exists() {
-        if wait < 1.0 {
-            let mut p = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            unsafe { libc::poll(&mut p, 1, (wait * 1000.0) as i32) };
-        }
         // With a long wait it sleeps here, as cargo does.
-        if !matches!((&*pipe).read(&mut [0]), Ok(1)) {
+        if !jobs.take(Duration::from_secs_f64(wait)) {
             continue;
         }
         if !work.claim() {
-            (&*pipe).write_all(b"+").unwrap();
+            jobs.put();
             break;
         }
-        let (work, pipe) = (work.clone(), pipe.clone());
+        let (work, jobs) = (work.clone(), jobs.clone());
         all.push(std::thread::spawn(move || {
             work.step();
-            (&*pipe).write_all(b"+").unwrap();
+            jobs.put();
         }));
         all.retain(|t| !t.is_finished());
     }
     all.into_iter().for_each(|t| t.join().unwrap());
 }
 
+/// The client side of a job server.
+#[cfg(unix)]
+struct Jobs(fs::File);
+
+#[cfg(unix)]
+impl Jobs {
+    fn open(auth: &str) -> Jobs {
+        Jobs(OpenOptions::new().read(true).write(true).open(auth.strip_prefix("fifo:").unwrap()).unwrap())
+    }
+
+    /// Sleeps in read() when the wait is long, as cargo does.
+    fn take(&self, wait: Duration) -> bool {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        if wait < Duration::from_secs(1) {
+            let mut p = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+            unsafe { libc::poll(&mut p, 1, wait.as_millis() as i32) };
+        }
+        matches!((&self.0).read(&mut [0]), Ok(1))
+    }
+
+    fn put(&self) {
+        (&self.0).write_all(b"+").unwrap();
+    }
+}
+
+#[cfg(windows)]
+struct Jobs(usize);
+
+#[cfg(windows)]
+impl Jobs {
+    fn open(auth: &str) -> Jobs {
+        use windows_sys::Win32::System::Threading::*;
+        let name: Vec<u16> = auth.encode_utf16().chain([0]).collect();
+        let s = unsafe { OpenSemaphoreW(SYNCHRONIZATION_SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, 0, name.as_ptr()) };
+        assert!(!s.is_null(), "{auth}: {}", std::io::Error::last_os_error());
+        Jobs(s as usize)
+    }
+
+    fn take(&self, wait: Duration) -> bool {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.0 as _, wait.as_millis() as u32) == 0 }
+    }
+
+    fn put(&self) {
+        use windows_sys::Win32::System::Threading::ReleaseSemaphore;
+        assert_ne!(unsafe { ReleaseSemaphore(self.0 as _, 1, std::ptr::null_mut()) }, 0);
+    }
+}
+
+/// Stands before the compiler: see WRAPPER in tests/builds.rs.
+fn wrap(args: &[String]) -> i32 {
+    let mut compiler = Command::new(&args[0]);
+    compiler.args(&args[1..]);
+    let part = args.windows(2).any(|w| w[0] == "--crate-name" && w[1].starts_with("part"));
+    if !part {
+        return compiler.status().unwrap().code().unwrap();
+    }
+    let (me, peak) = (std::process::id(), std::env::var("PEAK").unwrap().parse().unwrap());
+    log(&format!("+ cargo {me}\n"));
+    for _ in 0..600 {
+        if full("cargo", peak) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let code = compiler.status().unwrap().code().unwrap();
+    log(&format!("- cargo {me}\n"));
+    code
+}
+
+#[cfg(unix)]
+fn special(args: &[String]) {
+    if args[0] == "server" {
+        assert!(unsafe { libc::setsid() } > 0);
+    }
+}
+
+/// What the tests for Windows need, where a unix test asks the shell.
+#[cfg(windows)]
+#[allow(clippy::zombie_processes)] // Windows has none.
+fn special(args: &[String]) {
+    use std::process::{exit, Stdio};
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    static CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    unsafe extern "system" fn answer(_: u32) -> i32 {
+        match CODE.load(Ordering::SeqCst) {
+            0 => 1,
+            code => exit(code),
+        }
+    }
+    let child = |args: &[&str]| {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+    };
+    match args[0].as_str() {
+        "pass" => {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
+            std::io::stdout().write_all(format!("{}|{}|", args[1], args[2]).as_bytes()).unwrap();
+            std::io::stderr().write_all(b"err\n").unwrap();
+            exit(42);
+        }
+        "exit" => exit(args[1].parse().unwrap()),
+        "touch" => {
+            fs::write(dir().join("up"), "").unwrap();
+            exit(0);
+        }
+        // Take so many MiB and use them.
+        "eat" => {
+            let mut all: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..args[1].parse::<usize>().unwrap() {
+                let mut v = Vec::new();
+                if v.try_reserve_exact(1 << 20).is_err() {
+                    exit(3);
+                }
+                v.resize(1 << 20, 1);
+                all.push(v);
+            }
+            exit(i32::from(all.iter().any(|v| v[4096] != 1)));
+        }
+        // Has an answer to Ctrl-Break, and a helper that has none.
+        "answers" => {
+            CODE.store(args[1].parse().unwrap(), Ordering::SeqCst);
+            unsafe { SetConsoleCtrlHandler(Some(answer), 1) };
+            let _helper = child(&["deaf"]);
+            fs::write(dir().join("up"), "").unwrap();
+        }
+        "deaf" => {
+            unsafe { SetConsoleCtrlHandler(Some(answer), 1) };
+            fs::write(dir().join("pid"), std::process::id().to_string()).unwrap();
+        }
+        "starts-server" => {
+            let server = child(&["server"]).id();
+            fs::write(dir().join("pid"), format!("{server}\n")).unwrap();
+            if args[1] == "end" {
+                exit(0);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("steps") => return steps(&args[1..]),
-        Some("step") => return step(&args[1], args[2].parse().unwrap()),
-        Some("server") => assert!(unsafe { libc::setsid() } > 0),
-        _ => {}
+    let is = |name: &str| args.first().is_some_and(|a| a == name);
+    if is("steps") {
+        return steps(&args[1..]);
+    }
+    if is("step") {
+        return step(&args[1], args[2].parse().unwrap());
+    }
+    if std::env::var_os("PEAK").is_some()
+        && args.first().and_then(|a| Path::new(a).file_stem()).is_some_and(|n| n == "rustc")
+    {
+        std::process::exit(wrap(&args));
+    }
+    if !args.is_empty() {
+        special(&args);
     }
     std::thread::sleep(Duration::from_secs(600));
 }

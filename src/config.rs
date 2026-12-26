@@ -273,7 +273,7 @@ impl Config {
         if c.dir.is_relative() {
             c.dir = std::env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?.join(&c.dir);
         }
-        if c.dir.to_string_lossy().contains(char::is_whitespace) {
+        if sys::STATE_PATH_TRAVELS && c.dir.to_string_lossy().contains(char::is_whitespace) {
             // The path travels in CARGO_MAKEFLAGS, which is split at spaces.
             return Err(format!("the state folder must not have a space in its name: {}", c.dir.display()));
         }
@@ -441,6 +441,6 @@ mod tests {
         assert!(cfg("colour = red", &[]).unwrap().notes[0].contains("line 1: unknown setting `colour`"));
         assert!(cfg("threads", &[]).is_err());
         assert!(cfg("", &[("BUILDQ_THREADS", "0")]).unwrap_err().contains("BUILDQ_THREADS"));
-        assert!(cfg("dir = /a b", &[]).is_err());
+        assert_eq!(cfg("dir = /a b", &[]).is_err(), sys::STATE_PATH_TRAVELS);
     }
 }

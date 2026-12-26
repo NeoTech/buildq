@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::os::{self, Family, Fork, Signals};
-use super::{Bounds, Exit, How, Started};
+use super::{code_for, Bounds, Exit, How, Started};
 use crate::run::FAILED;
 use crate::say;
 
@@ -42,12 +42,6 @@ pub fn now_ms() -> u64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(os::BOOT_CLOCK, &mut t) };
     (t.tv_sec as u64) * 1000 + (t.tv_nsec as u64) / 1_000_000
-}
-
-/// The number behind `name` in a text like /proc/meminfo, in bytes.
-pub fn memory_line(text: &str, name: &str) -> Option<u64> {
-    let rest = text.lines().find_map(|l| l.strip_prefix(name))?;
-    rest.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
 }
 
 /// Bytes that a normal user can still write on the disk of `p`.
@@ -95,6 +89,17 @@ pub fn state_folder(home: Option<&Path>) -> Option<PathBuf> {
 /// Make a folder that only this user can use.
 pub fn private_folder(p: &Path) -> io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)
+}
+
+/// A file with locks on single bytes.
+pub type LockFile = File;
+
+/// The path of the job server is in CARGO_MAKEFLAGS, which is split at spaces.
+pub const STATE_PATH_TRAVELS: bool = true;
+
+/// Open it only to look.
+pub fn open_to_look(p: &Path) -> io::Result<File> {
+    File::open(p)
 }
 
 /// Open a file to read and write it, and make it if there is none.
@@ -458,15 +463,6 @@ pub fn end_like(e: Exit) -> ! {
             mask_change(libc::SIG_SETMASK, &[]);
         }
         libc::_exit(e.code())
-    }
-}
-
-/// Exit codes for a command that did not start, the same as those of `env`.
-pub(super) fn code_for(e: &io::Error) -> i32 {
-    if e.kind() == io::ErrorKind::NotFound {
-        127
-    } else {
-        126
     }
 }
 

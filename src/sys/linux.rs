@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::unix::{c_path, check, code_for, kill, mask_change, pipe, poll, reap, FORWARD};
-use super::{Bounds, Exit, JobServer, Process, Wake};
+use super::unix::{c_path, check, kill, mask_change, pipe, poll, reap, FORWARD};
+use super::{code_for, Bounds, Exit, JobServer, Process, Wake};
 use crate::brake::{self, Pressure};
 use crate::run::{gib, FAILED};
 use crate::say;
@@ -33,7 +33,7 @@ pub(super) const BOOT_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 /// A number of /proc/meminfo or of a file like it, in bytes.
 fn meminfo(file: &Path, name: &str) -> Option<u64> {
     let text = std::fs::read_to_string(file).ok()?;
-    super::unix::memory_line(&text, name)
+    super::memory_line(&text, name)
 }
 
 pub fn total_memory() -> Option<u64> {

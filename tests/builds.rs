@@ -6,16 +6,23 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::fs;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
+#[cfg(unix)]
 use std::os::fd::FromRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 mod system;
-use system::{alive, child_of, end_of, open_files, output_of, server, ticks};
+use system::{alive, chain, end_of, keeper, kill_hard, output_of, stand_in, ticks, was_killed_hard};
+#[cfg(unix)]
+use system::{child_of, open_files, server, signal};
 
 const LATE: Duration = Duration::from_secs(60);
 
@@ -70,10 +77,7 @@ impl Lab {
         fs::create_dir_all(dir.join("pressure")).unwrap();
         fs::write(dir.join("log"), "").unwrap();
         let lab = Lab { dir, env: Vec::new() };
-        if cfg!(target_os = "macos") {
-            // Its bash is too old for STEPS.
-            lab.script("steps.sh", &format!("#!/bin/sh\nexec '{}' steps \"$@\"\n", system::stand_in().display()));
-        } else {
+        if cfg!(target_os = "linux") {
             lab.script("steps.sh", STEPS);
         }
         lab.pressure("io", 0.0);
@@ -125,6 +129,7 @@ impl Lab {
     fn script(&self, name: &str, text: &str) -> String {
         let p = self.dir.join(name);
         fs::write(&p, text).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         p.display().to_string()
     }
@@ -154,9 +159,20 @@ impl Lab {
         Kill(self.cmd(args).spawn().unwrap())
     }
 
+    /// The stand-in build with these arguments. The bash of macOS is too old for
+    /// STEPS, and Windows has no named pipe that it could read.
+    fn build(&self, args: &[&str]) -> Kill {
+        if cfg!(target_os = "linux") {
+            let script = self.dir.join("steps.sh").display().to_string();
+            self.start(&[&[&*script], args].concat())
+        } else {
+            let program = stand_in().display().to_string();
+            self.start(&[&[&*program, "steps"], args].concat())
+        }
+    }
+
     fn steps(&self, name: &str, steps: usize, peak: usize) -> Kill {
-        let script = self.dir.join("steps.sh").display().to_string();
-        self.start(&[&script, name, &steps.to_string(), &peak.to_string()])
+        self.build(&[name, &steps.to_string(), &peak.to_string()])
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -221,10 +237,6 @@ fn ok(k: &mut Kill) {
     assert!(s.success(), "{s}");
 }
 
-fn signal(pid: u32, sig: i32) {
-    assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
-}
-
 // ---- the pool ------------------------------------------------------------------
 
 #[test]
@@ -249,8 +261,7 @@ fn two_three_and_four_builds_stay_inside_the_pool() {
 #[test]
 fn a_busy_build_gives_threads_to_a_later_one() {
     let lab = Lab::new("fair");
-    let script = lab.dir.join("steps.sh").display().to_string();
-    let _a = lab.start(&[&script, "a", "100000", "4", "600"]);
+    let _a = lab.build(&["a", "100000", "4", "600"]);
     until("a uses all", || lab.peak(Some("a")) == 4);
     // Two of the four threads are the fair share of b.
     ok(&mut lab.steps("b", 6, 2));
@@ -292,8 +303,7 @@ fn one_build_keeps_to_its_limit_unless_it_is_alone_on_a_quiet_machine() {
 #[test]
 fn a_lone_build_gives_way_when_a_second_one_comes() {
     let lab = Lab::new("cap-late").set("BUILDQ_MAX_THREADS_PER_RUN", 2);
-    let script = lab.dir.join("steps.sh").display().to_string();
-    let _a = lab.start(&[&script, "a", "100000", "4", "600"]);
+    let _a = lab.build(&["a", "100000", "4", "600"]);
     until("a uses all", || lab.peak(None) == 4);
     // The second one wants nothing, but a must go down to its limit.
     let _b = lab.sh("exec sleep 600");
@@ -309,9 +319,8 @@ fn a_lone_build_gives_way_when_a_second_one_comes() {
 fn pressure_brakes_a_running_build_and_lets_it_go_again() {
     for what in ["io", "memory"] {
         let lab = Lab::new(&format!("brake-{what}"));
-        let script = lab.dir.join("steps.sh").display().to_string();
         // Steps follow each other without a gap, as when a build only links.
-        let _a = lab.start(&[&script, "a", "100000", "4", "600"]);
+        let _a = lab.build(&["a", "100000", "4", "600"]);
         until("it uses all", || lab.peak(None) == 4);
         assert!(lab.status().contains("brake off"));
         let steps = |n| {
@@ -353,19 +362,14 @@ fn a_kernel_without_pressure_files_means_no_brake() {
 #[test]
 fn threads_come_back_after_kill_9() {
     let lab = Lab::new("kill9");
-    for victim in ["front", "keeper", "command"] {
+    for n in 0.. {
         fs::write(lab.dir.join("log"), "").unwrap();
-        let mut a = lab.steps(victim, 100_000, 4);
+        let mut a = lab.steps(&format!("victim{n}"), 100_000, 4);
         until("it uses all threads", || lab.peak(None) == 4);
-        let front = a.0.id();
-        let keeper = child_of(front);
-        let pid = match victim {
-            "front" => front,
-            "keeper" => keeper,
-            _ => child_of(keeper),
-        };
-        signal(pid, libc::SIGKILL);
-        assert_eq!(end_of(&mut a.0).signal(), Some(libc::SIGKILL));
+        let all = chain(a.0.id());
+        let Some((victim, pid)) = all.get(n) else { break };
+        kill_hard(*pid);
+        assert!(was_killed_hard(end_of(&mut a.0)), "{victim}");
         lab.until_status("threads  0 of 4");
         lab.until_status("running  0");
         for p in lab.step_pids() {
@@ -384,7 +388,7 @@ fn buildq_itself_sleeps_while_nothing_changes() {
     lab.until_status("running  1");
     let wait = lab.sh("true");
     lab.until_status("waiting  1");
-    let ticks = |k: &Kill| ticks(child_of(k.0.id()));
+    let ticks = |k: &Kill| ticks(keeper(k.0.id()));
     let before = [ticks(&run), ticks(&wait)];
     std::thread::sleep(Duration::from_secs(2));
     // A busy loop would use up to 200 ticks (one tick is 10 ms).
@@ -440,6 +444,8 @@ fn a_new_build_waits_for_memory_and_says_so() {
     assert!(lab.has("ran"));
 }
 
+/// Windows has no Ctrl-Z that stops a program.
+#[cfg(unix)]
 #[test]
 fn a_frozen_waiter_does_not_hold_up_the_queue() {
     let lab = Lab::new("frozen").set("BUILDQ_MAX_RUNS", 1);
@@ -463,6 +469,8 @@ fn a_frozen_waiter_does_not_hold_up_the_queue() {
 
 // ---- being invisible -----------------------------------------------------------
 
+/// The sh of a Windows machine changes some arguments itself; see the next test.
+#[cfg(unix)]
 #[test]
 fn exit_code_streams_and_arguments_pass_through() {
     for scope in ["on", "off"] {
@@ -481,6 +489,54 @@ fn exit_code_streams_and_arguments_pass_through() {
         let log = lab.read("runs.log");
         assert_eq!(log.lines().count(), 4, "{log}");
         assert!(log.contains("exit=42") && log.contains("exit=139"), "{log}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn exit_code_streams_and_arguments_pass_through_on_windows() {
+    let lab = Lab::new("pass");
+    let me = stand_in().display().to_string();
+    let odd = "a %PATH% ^x & \"q\" 'r' c:\\d\\ é * \\\"";
+    let mut k = lab
+        .cmd(&[&me, "pass", odd, ""])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    k.stdin.take().unwrap().write_all(b"in ").unwrap();
+    let out = output_of(k);
+    assert_eq!(out.status.code(), Some(42));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("in {odd}||"));
+    assert!(String::from_utf8(out.stderr).unwrap().ends_with("err\n"));
+    assert_eq!(lab.run(&["no-such-program"]).status.code(), Some(127));
+    // An access violation, as a program that crashed has it.
+    assert_eq!(lab.run(&[&me, "exit", "-1073741819"]).status.code(), Some(-1073741819));
+    assert_eq!(lab.read("runs.log").lines().count(), 3);
+
+    // Tools such as npm are .cmd files, and people leave the ending out.
+    let tools = lab.dir.join("my tools");
+    fs::create_dir(&tools).unwrap();
+    fs::write(tools.join("tool.cmd"), "@echo off\r\necho got %1 %2\r\nexit /b 7\r\n").unwrap();
+    let old = std::env::var("PATH").unwrap();
+    let lab = lab.set("PATH", format!("{};{old}", tools.display()));
+    let out = lab.run(&["tool", "x", "a b"]);
+    assert_eq!((out.status.code(), &*String::from_utf8_lossy(&out.stdout)), (Some(7), "got x \"a b\"\r\n"));
+}
+
+/// Windows refuses the memory, and the program sees that. Nothing ends it.
+#[cfg(windows)]
+#[test]
+fn a_build_cannot_take_too_much_memory() {
+    let me = stand_in().display().to_string();
+    for (limit, fits) in [("off", true), ("300M", false)] {
+        let lab = Lab::new("too-much").set("BUILDQ_MEMORY_MAX", limit);
+        let out = lab.run(&[&me, "eat", "600"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), fits, "{err}");
+        assert_eq!(err.contains("(setting memory_max)"), !fits, "{err}");
+        lab.until_status("threads  0 of 4");
     }
 }
 
@@ -513,18 +569,18 @@ fn without_systemd_it_says_one_line_and_runs() {
 }
 
 /// Linux measures the pressure on the disk and has scopes.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn a_setting_that_does_nothing_here_says_so() {
-    let lab = Lab::new("no-effect").set("BUILDQ_MEMORY_MAX", "50M");
+    let lab = Lab::new("no-effect").set("BUILDQ_MEMORY_HIGH", "50M");
     let out = lab.run(&["echo", "hi"]);
     assert_eq!(out.stdout, b"hi\n");
     let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.lines().count() == 1 && err.contains("memory_max does nothing here"), "{err}");
+    assert!(err.lines().count() == 1 && err.contains("memory_high does nothing here"), "{err}");
     let out = String::from_utf8(lab.run(&["set", "disk_pressure_high", "30"]).stdout).unwrap();
     assert!(out.contains("does nothing here"), "{out}");
     let out = String::from_utf8(lab.run(&["set"]).stdout).unwrap();
-    assert!(out.contains("macOS does not measure disk pressure"), "{out}");
+    assert!(out.contains("measure disk pressure"), "{out}");
     // With the numbers of the system: a level for the memory, nothing for the disk.
     let out = lab.cmd(&["--status"]).env_remove("BUILDQ_PRESSURE_DIR").output().unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
@@ -546,6 +602,8 @@ fn the_make_of_macos_runs_but_does_not_share_the_pool() {
     }
 }
 
+/// For Windows see `ctrl_break_ends_the_build`.
+#[cfg(unix)]
 #[test]
 fn signals_reach_the_command_and_leave_nothing_behind() {
     let lab = Lab::new("signals");
@@ -571,6 +629,8 @@ fn signals_reach_the_command_and_leave_nothing_behind() {
     assert!(!lab.has("ran"));
 }
 
+/// For Windows see `ctrl_break_ends_the_build`.
+#[cfg(unix)]
 #[test]
 fn ctrl_c_on_a_terminal() {
     let lab = Lab::new("ctrl-c");
@@ -607,6 +667,7 @@ fn ctrl_c_on_a_terminal() {
 }
 
 /// Also while buildq forks, waits in line or starts the command.
+#[cfg(unix)]
 #[test]
 fn a_signal_is_never_lost() {
     let lab = Lab::new("any-moment");
@@ -630,6 +691,82 @@ fn a_signal_is_never_lost() {
     assert_eq!(lost, [], "signal and round");
 }
 
+/// Windows has no signals, but a console that tells all its programs. Ctrl-Break
+/// takes the same way as Ctrl-C, and a test can send it to one group only.
+#[cfg(windows)]
+#[test]
+fn ctrl_break_ends_the_build() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT;
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+    let me = stand_in().display().to_string();
+    let start = |lab: &Lab, args: &[&str]| {
+        let mut c = lab.cmd(&[&[&*me], args].concat());
+        Kill(c.creation_flags(CREATE_NEW_PROCESS_GROUP).stderr(Stdio::null()).spawn().unwrap())
+    };
+    let tell = |k: &Kill| assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, k.0.id()) }, 0);
+
+    // The command answers with its own code; its helper takes no notice.
+    let lab = Lab::new("break");
+    let mut a = start(&lab, &["answers", "5"]);
+    until("both run", || lab.has("up") && lab.has("pid"));
+    let helper: i32 = lab.read("pid").trim().parse().unwrap();
+    assert!(alive(helper));
+    tell(&a);
+    assert_eq!(end_of(&mut a.0).code(), Some(5));
+    assert!(!alive(helper));
+
+    // One that still waits ends at once.
+    let lab = Lab::new("break-wait").set("BUILDQ_MAX_RUNS", 1);
+    let _a = lab.start(&[&me, "sleep"]);
+    lab.until_status("running  1");
+    let mut b = start(&lab, &["touch"]);
+    lab.until_status("waiting  1");
+    tell(&b);
+    assert_eq!(end_of(&mut b.0).code(), Some(STATUS_CONTROL_C_EXIT));
+    lab.until_status("waiting  0");
+    assert!(!lab.has("up"));
+
+    // At any moment of a start.
+    let lab = Lab::new("break-any");
+    for n in 0..40 {
+        let mut c = start(&lab, &["sleep"]);
+        std::thread::sleep(Duration::from_millis(n * 2));
+        tell(&c);
+        assert!(!end_of(&mut c.0).success());
+    }
+    lab.until_status("running  0");
+}
+
+/// What `kill -9` does to a unix build, seen from inside: nothing runs on.
+#[cfg(windows)]
+#[test]
+fn a_server_may_stay_when_the_build_ends_but_not_when_buildq_is_killed() {
+    let me = stand_in().display().to_string();
+    for killed in [false, true] {
+        let lab = Lab::new("server");
+        let mut a = lab.start(&[&me, "starts-server", if killed { "stay" } else { "end" }]);
+        until("the server runs", || lab.read("pid").ends_with('\n'));
+        let server: i32 = lab.read("pid").trim().parse().unwrap();
+        if killed {
+            kill_hard(a.0.id());
+            end_of(&mut a.0);
+            until("nothing is left", || !alive(server));
+        } else {
+            ok(&mut a);
+            // It holds no lock, and its life does not hang on ours.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(alive(server), "a server may stay");
+            let status = lab.status();
+            kill_hard(server as u32);
+            assert!(status.contains("threads  0 of 4") && status.contains("running  0"), "{status}");
+        }
+    }
+}
+
+/// For Windows see the test before this one.
+#[cfg(unix)]
 #[test]
 fn a_server_that_the_command_starts_holds_no_lock() {
     let lab = Lab::new("server");
@@ -673,9 +810,8 @@ fn settled(lab: &Lab, want: &str) {
 }
 
 fn endless(lab: &Lab, name: &str, peak: &str) -> Kill {
-    let script = lab.dir.join("steps.sh").display().to_string();
     // It sleeps in read(), as cargo does.
-    lab.start(&[&script, name, "100000", peak, "600"])
+    lab.build(&[name, "100000", peak, "600"])
 }
 
 fn more_steps(lab: &Lab, name: &str, n: usize) {
@@ -815,14 +951,19 @@ fn set_keeps_the_file_the_link_and_the_changes_of_others() {
     fs::create_dir(&real).unwrap();
     let text = "# my file\nthreads = 2   # two\nfuture_thing = 1\n\nmax_runs = 1\n";
     fs::write(real.join("my-config"), text).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(real.join("my-config"), fs::Permissions::from_mode(0o640)).unwrap();
     fs::remove_file(lab.dir.join("config")).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(real.join("my-config"), lab.dir.join("config")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(real.join("my-config"), lab.dir.join("config")).unwrap();
     assert!(lab.run(&["set", "threads", "1"]).status.success());
     let now = || fs::read_to_string(real.join("my-config")).unwrap();
     assert_eq!(now(), text.replace("threads = 2 ", "threads = 1 "));
     assert!(lab.dir.join("config").is_symlink());
     assert_eq!(fs::read_to_string(real.join("my-config.bak")).unwrap(), text);
+    #[cfg(unix)]
     assert_eq!(fs::metadata(real.join("my-config")).unwrap().permissions().mode() & 0o777, 0o640);
 
     let before = now();
@@ -881,7 +1022,7 @@ exit $code
 
 fn cargo_builds(lab: Lab, builds: usize, peak: usize) -> i32 {
     let lab = lab.set("PEAK", peak);
-    let wrapper = lab.script("wrapper.sh", WRAPPER);
+    let wrapper = if cfg!(windows) { stand_in().display().to_string() } else { lab.script("wrapper.sh", WRAPPER) };
     let lab = lab.set("RUSTC_WRAPPER", wrapper).set("CARGO_NET_OFFLINE", true);
     for i in 0..8 {
         let part = lab.dir.join(format!("part{i}"));

@@ -12,12 +12,21 @@ mod os;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod os;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod os;
+#[cfg(unix)]
+mod unix;
 
 pub use os::*;
+#[cfg(unix)]
+pub use unix::*;
 
 /// The program of examples/stand_in.rs. `cargo test` builds it.
 pub fn stand_in() -> PathBuf {
-    let p = Path::new(env!("CARGO_BIN_EXE_buildq")).with_file_name("examples").join("stand_in");
+    let p = Path::new(env!("CARGO_BIN_EXE_buildq"))
+        .with_file_name("examples")
+        .join(format!("stand_in{}", std::env::consts::EXE_SUFFIX));
     assert!(p.exists(), "build it first: cargo build --example stand_in");
     p
 }
@@ -26,10 +35,7 @@ pub fn stand_in() -> PathBuf {
 const LATE: Duration = Duration::from_secs(120);
 
 fn too_late(what: &str) -> ! {
-    let all = Command::new("ps").args(["-axo", "pid,ppid,pgid,stat,command"]).output().unwrap();
-    let ours = String::from_utf8_lossy(&all.stdout).into_owned();
-    let ours: Vec<&str> = ours.lines().filter(|l| l.contains("target/")).collect();
-    panic!("{what} does not end. Processes:\n{}", ours.join("\n"));
+    panic!("{what} does not end. Processes:\n{}", list());
 }
 
 /// Wait for the end, but not for ever: a test that hangs tells nothing.
