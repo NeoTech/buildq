@@ -671,7 +671,7 @@ impl Drop for Processors {
 
 #[test]
 fn a_second_build_waits_until_enough_processors_are_free() {
-    let lab = Lab::new("few-processors").set("BUILDQ_MIN_FREE_PROCESSORS", 4);
+    let lab = Lab::new("few-processors").set("BUILDQ_MIN_FREE_PROCESSORS", 2);
     let processors = Processors::new(&lab, 1);
     let wait = |n: u32| lab.sh(&format!("until [ -e $DIR/go{n} ]; do sleep 0.02; done"));
     // Alone it starts at once: what keeps them busy may never end.
@@ -686,7 +686,7 @@ fn a_second_build_waits_until_enough_processors_are_free() {
     });
     let status = lab.status();
     assert!(status.contains("running  1") && status.contains("waiting  1"), "{status}");
-    let want = "idle     1.0 processors, TOO FEW, no second build starts; a new build beside others needs 4";
+    let want = "idle     1.0 processors, TOO FEW, no second build starts; a new build beside others needs 2";
     assert!(status.contains(want), "{status}");
     processors.set(8);
     lab.until_status("running  2");
