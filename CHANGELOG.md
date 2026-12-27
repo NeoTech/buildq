@@ -7,6 +7,8 @@
 - `max_load`: while the load average is above it (twice the number of processors), no
   second build starts. It counts everything on the machine, also what is not in the
   pool, such as test programs and containers.
+- `processors_per_run` (Linux): one build and its programs see only so many processors.
+  Test programs that start a thread for each processor then start fewer.
 - macOS, on Apple Silicon and Intel. README.md says what is different there.
 - Windows. README.md says what is different there.
 - `buildq top` ends when its terminal is gone. It stayed, and used a whole

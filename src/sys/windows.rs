@@ -124,10 +124,16 @@ pub fn no_effect(setting: &str) -> Option<&'static str> {
             Some("Windows tells memory pressure in levels, so only `off` counts")
         }
         "memory_high" => Some("Windows cannot slow a build down for its memory"),
+        "processors_per_run" => Some("buildq cannot do this on Windows yet"),
         "max_load" => Some("Windows has no load average"),
         "swap_max" => Some("on Windows, memory_max counts memory and swap together"),
         _ => None,
     }
+}
+
+/// See `no_effect`.
+pub fn use_processors(_n: usize, _place: usize) -> io::Result<()> {
+    Ok(())
 }
 
 /// Processors of the machine that are switched on, in all groups.

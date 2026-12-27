@@ -148,6 +148,12 @@ Test programs do not ask a job server. Each build runs in a transient scope
 weight does nothing while the machine has free time. Normal programs have
 weight 100, a build has 50.
 
+The weight shares the time, but it does not make a program smaller. One that starts
+a thread for each processor kept 44 threads busy in a build that counted as one.
+`processors_per_run` gives a build a window of processors (`sched_setaffinity`),
+and such programs then start fewer threads. Neighbours in the table overlap by a
+half. It is off by default, because a build that is alone gets slower.
+
 systemd-run and the command must not be mixed up: if systemd-run fails, buildq
 goes on without a scope; if the command fails, that is the result. So
 systemd-run starts a small helper (buildq itself), which reports through a pipe
@@ -393,6 +399,6 @@ started. On unix it ends that too.
 ## Not done
 
 - One pool for several users.
-- Limits for test programs in number of threads. The weight is enough for a fair
-  share, but many test threads still run at once.
+- A pool for the threads of test programs. `processors_per_run` only makes each
+  build smaller.
 - Other systems than Linux, macOS and Windows.

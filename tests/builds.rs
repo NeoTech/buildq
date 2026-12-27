@@ -1172,6 +1172,7 @@ fn set_keeps_the_file_the_link_and_the_changes_of_others() {
         ("disk_temp_low", "70"),
         ("min_free_memory", "1M"),
         ("max_load", "12.5"),
+        ("processors_per_run", "3"),
         ("max_threads_per_run", "1"),
         ("paused", "off"),
     ];
@@ -1184,6 +1185,23 @@ fn set_keeps_the_file_the_link_and_the_changes_of_others() {
     assert!(list.contains("disk_pressure_high     31") && list.contains("unknown setting `future_thing`"), "{list}");
     let left: Vec<_> = fs::read_dir(&real).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(left.len(), 2, "{left:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_sees_only_its_processors() {
+    let lab = Lab::new("processors");
+    let count = |lab: &Lab| {
+        let out = lab.run(&["nproc"]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().parse::<usize>().unwrap()
+    };
+    let all = count(&lab);
+    let lab = lab.set("BUILDQ_PROCESSORS_PER_RUN", 1);
+    assert_eq!(count(&lab), 1);
+    // More than there are changes nothing.
+    let lab = lab.set("BUILDQ_PROCESSORS_PER_RUN", 1000);
+    assert_eq!(count(&lab), all);
 }
 
 // ---- real cargo ----------------------------------------------------------------

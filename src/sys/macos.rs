@@ -38,11 +38,17 @@ pub fn no_effect(setting: &str) -> Option<&'static str> {
         "memory_pressure_high" | "memory_pressure_low" | "pressure_high" | "pressure_low" => {
             Some("macOS measures memory pressure in levels, so only `off` counts")
         }
+        "processors_per_run" => Some("macOS cannot keep a program on some of the processors"),
         "scope" | "cpu_weight" | "memory_high" | "memory_max" | "swap_max" => {
             Some("macOS has no limits for a group of processes")
         }
         _ => None,
     }
+}
+
+/// See `no_effect`.
+pub fn use_processors(_n: usize, _place: usize) -> io::Result<()> {
+    Ok(())
 }
 
 pub(super) const SIGNALS: i32 = 32;
