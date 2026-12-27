@@ -215,6 +215,11 @@ fn run_command(live: &mut Live, job: &Job, pool: &mut Pool, slot: usize, guard: 
         memory_max: cfg.memory_max,
         swap_max: cfg.swap_max,
     });
+    if let Some(n) = cfg.processors_per_run {
+        if let Err(e) = sys::use_processors(n, slot) {
+            say(&format!("this build sees all processors: {e}"));
+        }
+    }
     pool.balance();
     if let Started::Failed(e) = guard.start(bounds, &job.command, &env)? {
         return Ok(cannot_run(job, &e));

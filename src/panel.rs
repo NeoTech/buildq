@@ -123,6 +123,7 @@ impl Panel {
             let (least, most) = match e.name {
                 "threads" => (1.0, self.processors as f64),
                 "max_threads_per_run" | "max_runs" => (1.0, threads),
+                "processors_per_run" => (1.0, self.processors as f64),
                 "max_load" => (*LOADS.start(), self.processors as f64 * 4.0),
                 "disk_temp_high" => {
                     (partner("_high", "_low").unwrap_or(*TEMPERATURES.start()) + 1.0, *TEMPERATURES.end())
@@ -272,6 +273,9 @@ mod tests {
         assert_eq!(new(&p, 10), "64");
         keys(&mut p, &path, &[Left; 80]);
         assert_eq!(new(&p, 10), "1");
+        // From `off` to all 16 processors.
+        keys(&mut p, &path, &[Down, Left]);
+        assert_eq!((p.at, new(&p, 11)), (11, "16".into()));
         assert_eq!(keys(&mut p, &path, &[Esc]), After::Close);
         assert!(std::fs::read_to_string(&path).unwrap().contains("threads = 2\n"), "Esc writes nothing");
     }

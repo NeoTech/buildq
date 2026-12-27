@@ -27,6 +27,30 @@ pub fn no_effect(_setting: &str) -> Option<&'static str> {
     None
 }
 
+/// Which of the `all` processors the build in this place uses: neighbours in the
+/// table overlap by a half, so that a few builds fill the whole machine.
+fn window(all: &[usize], n: usize, place: usize) -> Vec<usize> {
+    let begin = place * n.div_ceil(2) % all.len().max(1);
+    all.iter().cycle().skip(begin).take(n.min(all.len())).copied().collect()
+}
+
+/// From now on this thread and what it starts see only `n` processors.
+pub fn use_processors(n: usize, place: usize) -> io::Result<()> {
+    let size = std::mem::size_of::<libc::cpu_set_t>();
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    check(unsafe { libc::sched_getaffinity(0, size, &mut set) })?;
+    // A caller may have fewer already (taskset); stay inside of those.
+    let all: Vec<usize> = (0..size * 8).filter(|c| unsafe { libc::CPU_ISSET(*c, &set) }).collect();
+    if all.len() <= n {
+        return Ok(());
+    }
+    unsafe { libc::CPU_ZERO(&mut set) };
+    for c in window(&all, n, place) {
+        unsafe { libc::CPU_SET(c, &mut set) };
+    }
+    check(unsafe { libc::sched_setaffinity(0, size, &set) }).map(|_| ())
+}
+
 pub(super) const SIGNALS: i32 = 64;
 pub(super) const BOOT_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 
@@ -533,4 +557,21 @@ fn limits() -> u8 {
     let has = |f: &str| Path::new("/sys/fs/cgroup").join(path).join(f).exists();
     let cpu = if has("cpu.weight") { HAS_CPU } else { 0 };
     cpu | if has("memory.max") { HAS_MEMORY } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window;
+
+    #[test]
+    fn neighbours_get_other_processors() {
+        let all: Vec<usize> = (0..8).collect();
+        assert_eq!(window(&all, 4, 0), [0, 1, 2, 3]);
+        assert_eq!(window(&all, 4, 1), [2, 3, 4, 5]);
+        assert_eq!(window(&all, 4, 3), [6, 7, 0, 1]);
+        assert_eq!(window(&all, 4, 4), window(&all, 4, 0));
+        assert_eq!(window(&[2, 5, 7], 1, 1), [5]);
+        assert_eq!(window(&all, 9, 5).len(), 8);
+        assert!(window(&[], 3, 2).is_empty());
+    }
 }

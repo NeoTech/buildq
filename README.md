@@ -174,6 +174,7 @@ the others.
 | `max_runs` | `BUILDQ_MAX_RUNS` | a quarter of `threads`, from 2 to 8 | most builds at once; never more than `threads` | set, builds that start later |
 | `min_free_memory` | `BUILDQ_MIN_FREE_MEMORY` | `10%` | a new build starts only with this much free memory | set, builds that start later |
 | `max_load` | `BUILDQ_MAX_LOAD` | twice the number of processors | while a build runs, a new one starts only when the load average of the last minute is not above this; `off` for no limit. Not on Windows | set, builds that start later |
+| `processors_per_run` | `BUILDQ_PROCESSORS_PER_RUN` | `off` | how many processors one build sees, also when it is alone. Only on Linux | set, builds that start later |
 | `paused` | `BUILDQ_PAUSED` | `off` | with `on`, no new build starts | set, waiting builds |
 | `scope` | `BUILDQ_SCOPE` | `on` | put each build in its own systemd scope, for the next four settings | builds that start later |
 | `cpu_weight` | `BUILDQ_CPU_WEIGHT` | `50` | share of the processor when it is full; normal programs have 100 | builds that start later |
@@ -208,7 +209,7 @@ lines, and only you can read it.
 |---|---|
 | cargo, rustc | Yes. |
 | GNU make 4.4 or later, ninja 1.13 or later, started directly | Only with `makeflags = on`. Older versions of make can stop with an error then, so it is off by default. |
-| Test programs | No. They run with their own threads. The processor weight and the memory limit keep them fair. |
+| Test programs | No. They run with their own threads. The processor weight and the memory limit keep them fair. `processors_per_run` makes them smaller. |
 | All other programs | No, but they wait in the queue, and the weight and the memory limit count for them too. |
 
 ## When the disk or the memory is the problem
@@ -266,6 +267,12 @@ load average of the last minute, which counts everything on the machine:
   always run, so the queue never stands still because of other programs.
 - **At `max_load` or below**, waiting builds start.
 
+Many test programs start one thread for each processor that they see. Six of them
+on 24 processors are 144 threads. With `processors_per_run = 12` a build and all
+its programs see 12 processors, and builds beside each other get different ones.
+A build that is alone cannot use more either, so do not set it too low. A server
+that a build starts (sccache) keeps the limit of that build: start it before.
+
 `--status`, the view and the messages of a build say for example
 `load 52.3: a new build waits until it is not above 48`.
 
@@ -309,6 +316,7 @@ Everything above works the same, with these differences:
 | Temperature of a drive | measured, with a brake | not read, so there is no brake. The settings `disk_temp_*` do nothing |
 | Memory pressure | in percent | Windows says when memory is low (the brake is on) and when there is plenty (builds may grow). Between the two, builds are careful. Of `memory_pressure_high` only `off` counts |
 | Load average | measured, with a limit for new builds | Windows has none. `max_load` does nothing |
+| Fewer processors for one build | no | no. `processors_per_run` does nothing |
 | `memory_max` | the rest goes to swap; when that is full, the build is ended | counts memory and swap together. Windows refuses more, so the compiler reports an error, and buildq says why |
 | `memory_high`, `swap_max` | work | do nothing |
 | `cpu_weight` | 1 to 10000 | Windows knows 9 steps; 100 is the middle one, 50 is step 2 |

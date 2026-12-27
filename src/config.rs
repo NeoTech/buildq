@@ -31,6 +31,8 @@ pub struct Config {
     /// A second build starts only when the load average of the last minute is not
     /// above this. None: no limit.
     pub max_load: Option<f64>,
+    /// How many processors one build sees. None: all of them.
+    pub processors_per_run: Option<usize>,
     /// Put each build in its own systemd scope.
     pub scope: bool,
     pub cpu_weight: u32,
@@ -77,6 +79,7 @@ const KEYS: &[(&str, &str)] = &[
     ("max_runs", "BUILDQ_MAX_RUNS"),
     ("min_free_memory", "BUILDQ_MIN_FREE_MEMORY"),
     ("max_load", "BUILDQ_MAX_LOAD"),
+    ("processors_per_run", "BUILDQ_PROCESSORS_PER_RUN"),
     ("scope", "BUILDQ_SCOPE"),
     ("cpu_weight", "BUILDQ_CPU_WEIGHT"),
     ("memory_high", "BUILDQ_MEMORY_HIGH"),
@@ -227,6 +230,7 @@ impl Config {
             min_free: machine.memory / 10,
             // Up to here the work still goes on well; far above it, everything is slow.
             max_load: Some(machine.processors.max(1) as f64 * 2.0),
+            processors_per_run: None,
             scope: true,
             cpu_weight: 50,
             memory_high: Some(machine.memory / 10 * 6),
@@ -341,6 +345,9 @@ impl Config {
             "max_runs" => self.max_runs = number(v, 1, MAX_THREADS)?,
             "min_free_memory" => self.min_free = size(v, m.memory)?.unwrap_or(0),
             "max_load" => self.max_load = load(v)?,
+            "processors_per_run" => {
+                self.processors_per_run = if v == "off" { None } else { Some(number(v, 1, MAX_THREADS)?) }
+            }
             "scope" => self.scope = switch(v)?,
             "cpu_weight" => self.cpu_weight = number(v, 1, 10000)? as u32,
             "memory_high" => self.memory_high = size(v, m.memory)?,
@@ -456,6 +463,20 @@ mod tests {
         for bad in ["0", "0.9", "-3", "nan", "inf", "100001", "high"] {
             let e = cfg(&format!("max_load = {bad}"), &[]).unwrap_err();
             assert!(e.contains("max_load") && e.contains("load average"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_processors_for_one_build() {
+        assert_eq!(cfg("", &[]).unwrap().processors_per_run, None);
+        assert_eq!(cfg("processors_per_run = 12", &[]).unwrap().processors_per_run, Some(12));
+        let c = cfg("processors_per_run = 12", &[("BUILDQ_PROCESSORS_PER_RUN", "off")]).unwrap();
+        assert_eq!(c.processors_per_run, None);
+        for bad in ["0", "-1", "many", "1025"] {
+            assert!(
+                cfg(&format!("processors_per_run = {bad}"), &[]).unwrap_err().contains("processors_per_run"),
+                "{bad}"
+            );
         }
     }
 
