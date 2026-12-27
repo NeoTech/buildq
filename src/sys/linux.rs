@@ -78,6 +78,11 @@ pub fn pressure() -> [Option<Pressure>; 2] {
     brake::read_files(Path::new("/proc/pressure"))
 }
 
+/// See `ProcessorTimes`.
+pub fn processor_times() -> Option<super::ProcessorTimes> {
+    super::processor_lines(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
 /// The load averages of 1, 5 and 15 minutes.
 pub fn load() -> Option<[f64; 3]> {
     super::load_line(&std::fs::read_to_string("/proc/loadavg").ok()?)

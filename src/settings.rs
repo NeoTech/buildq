@@ -78,7 +78,7 @@ pub struct Setting {
 const NOW: &str = "running builds, in about 3 s";
 const NEXT: &str = "builds that start later";
 
-pub const SETTINGS: [Setting; 12] = [
+pub const SETTINGS: [Setting; 13] = [
     Setting { name: "threads", when: NOW, step: 1 },
     Setting { name: "max_threads_per_run", when: NOW, step: 1 },
     Setting { name: "disk_pressure_high", when: NOW, step: 5 },
@@ -91,6 +91,7 @@ pub const SETTINGS: [Setting; 12] = [
     Setting { name: "min_free_memory", when: NEXT, step: 1 },
     Setting { name: "max_load", when: NEXT, step: 1 },
     Setting { name: "processors_per_run", when: NEXT, step: 1 },
+    Setting { name: "min_free_processors", when: NEXT, step: 1 },
 ];
 
 /// The value now, written as in the file.
@@ -113,6 +114,7 @@ pub fn value(cfg: &Config, name: &str) -> String {
             b => format!("{}M", b >> 20),
         },
         "max_load" => mark(cfg.max_load),
+        "min_free_processors" => cfg.min_free_processors.map_or("off".into(), |n| n.to_string()),
         "processors_per_run" => cfg.processors_per_run.map_or("off".into(), |n| n.to_string()),
         "paused" => if cfg.paused { "on" } else { "off" }.into(),
         _ => String::new(),
@@ -379,6 +381,8 @@ mod tests {
             "max_load = 40",
             "processors_per_run = off",
             "processors_per_run = 8",
+            "min_free_processors = off",
+            "min_free_processors = 8",
             "unknown = 1",
         ] {
             assert_eq!(ok(good), Ok(()), "{good}");
@@ -399,6 +403,7 @@ mod tests {
             ("min_free_memory = 65G", "min_free_memory"),
             ("max_load = 0", "load average"),
             ("processors_per_run = 0", "processors_per_run"),
+            ("min_free_processors = 0", "min_free_processors"),
             ("paused = maybe", "on"),
         ] {
             let e = ok(bad).unwrap_err();

@@ -7,6 +7,9 @@
 - `max_load`: while the load average is above it (twice the number of processors), no
   second build starts. It counts everything on the machine, also what is not in the
   pool, such as test programs and containers.
+- `min_free_processors` (Linux): no second build starts while fewer processors than this
+  have nothing to do. The default is half of `max_threads_per_run`.
+- No second build starts while the brake for the disk or the memory is on.
 - `processors_per_run` (Linux): one build and its programs see only so many processors.
   Test programs that start a thread for each processor then start fewer.
 - macOS, on Apple Silicon and Intel. README.md says what is different there.

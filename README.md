@@ -20,7 +20,7 @@ There is no server to install or to start. You only put `buildq` before the
 command. This is `buildq top`, the live view:
 
     ┌──────────────────────────────────────────────────────────────────────────────┐
-    │buildq   threads 9/16   runs 2/2   waiting 1   load 9.12 8.40 6.03            │
+    │buildq   threads 9/16   runs 2/2   waiting 1   idle 5   load 9.1 8.4 6.0      │
     │memory free 23.9 GiB   disk free 383.4 GiB   disk pressure some 0.0% full 0.0%│
     │brake off (on at 20%, off below 5%)   memory pressure 0.0%   disk 47 C        │
     └──────────────────────────────────────────────────────────────────────────────┘
@@ -86,6 +86,7 @@ Put `buildq` before each build, in every terminal:
     pressure disk 1.2%, memory 0.0%; brake off (on at 20%, off below 5%)
     heat     disk 47 C, brake off (on at 75 C, off below 68 C)
     load     11.8, a new build waits above 32
+    idle     5.3 processors, a new build beside others needs 3
     running  2 of at most 4
       pid 4242     0:02:10  threads 5  cargo test
       pid 4310     0:00:31  threads 4  cargo build --release
@@ -174,6 +175,7 @@ the others.
 | `max_runs` | `BUILDQ_MAX_RUNS` | a quarter of `threads`, from 2 to 8 | most builds at once; never more than `threads` | set, builds that start later |
 | `min_free_memory` | `BUILDQ_MIN_FREE_MEMORY` | `10%` | a new build starts only with this much free memory | set, builds that start later |
 | `max_load` | `BUILDQ_MAX_LOAD` | twice the number of processors | while a build runs, a new one starts only when the load average of the last minute is not above this; `off` for no limit. Not on Windows | set, builds that start later |
+| `min_free_processors` | `BUILDQ_MIN_FREE_PROCESSORS` | half of `max_threads_per_run` | while a build runs, a new one starts only when this many processors have nothing to do; `off` for no limit. Only on Linux | set, builds that start later |
 | `processors_per_run` | `BUILDQ_PROCESSORS_PER_RUN` | `off` | how many processors one build sees, also when it is alone. Only on Linux | set, builds that start later |
 | `paused` | `BUILDQ_PAUSED` | `off` | with `on`, no new build starts | set, waiting builds |
 | `scope` | `BUILDQ_SCOPE` | `on` | put each build in its own systemd scope, for the next four settings | builds that start later |
@@ -259,13 +261,17 @@ want to write. So buildq reads the temperature of the drives each 5 s:
 ## When the processors have too much to do
 
 The pool counts the threads of compilers. Test programs, containers and programs
-that somebody started without buildq are not in it. So buildq also looks at the
-load average of the last minute, which counts everything on the machine:
+that somebody started without buildq are not in it. So buildq also measures the
+whole machine:
 
+- **Fewer than `min_free_processors` idle** (mean of 5 s, only on Linux): no new
+  build starts while another one runs. A build that began in the last 10 s counts
+  as if it needed as many again, so builds that wait do not start all at once.
 - **Above `max_load`** (twice the number of processors) no new build starts while
   another one runs. Builds that run go on, with all their threads. One build can
   always run, so the queue never stands still because of other programs.
-- **At `max_load` or below**, waiting builds start.
+- **While the brake is on** for the disk or the memory, no second build starts either.
+- **Otherwise** waiting builds start.
 
 Many test programs start one thread for each processor that they see. Six of them
 on 24 processors are 144 threads. With `processors_per_run = 12` a build and all
@@ -276,11 +282,12 @@ that a build starts (sccache) keeps the limit of that build: start it before.
 `--status`, the view and the messages of a build say for example
 `load 52.3: a new build waits until it is not above 48`.
 
-- The number is slow: it needs about a minute to show that something began or
-  ended. Two builds that wait can start together when it falls.
+- The load average is slow: it needs about a minute to show that something began
+  or ended.
 - Programs that run at a low priority (`nice`) count as much as all others. If you
   have many of those on purpose, set `max_load` higher.
-- On Linux, programs that wait for the disk count too.
+- On Linux, programs that wait for the disk count in the load too. A processor
+  counts as idle while its program waits for the disk.
 
 ## On macOS
 
@@ -291,6 +298,7 @@ Everything above works the same, with these differences:
 | Disk pressure | measured, with a brake | not measured, so there is no brake for the disk. The settings `disk_pressure_*` do nothing |
 | Temperature of a drive | measured, with a brake | not read, so there is no brake. The settings `disk_temp_*` do nothing |
 | Memory pressure | in percent | one of three levels: from "warning" on, builds are careful; the brake is on while the level is "critical". Of `memory_pressure_high` only `off` counts |
+| Idle processors | measured, with a limit for new builds | not measured. `min_free_processors` does nothing |
 | Processor weight and memory limit for one build | with systemd | none. `scope`, `cpu_weight`, `memory_high`, `memory_max` and `swap_max` do nothing |
 | Free memory | `MemAvailable` of the kernel | free pages, file pages and pages that a program marked as not needed |
 | A build that is killed with `kill -9` | its threads are free at once | its threads are free at once; the others notice it within 0.25 s |
@@ -316,6 +324,7 @@ Everything above works the same, with these differences:
 | Temperature of a drive | measured, with a brake | not read, so there is no brake. The settings `disk_temp_*` do nothing |
 | Memory pressure | in percent | Windows says when memory is low (the brake is on) and when there is plenty (builds may grow). Between the two, builds are careful. Of `memory_pressure_high` only `off` counts |
 | Load average | measured, with a limit for new builds | Windows has none. `max_load` does nothing |
+| Idle processors | measured, with a limit for new builds | not measured. `min_free_processors` does nothing |
 | Fewer processors for one build | no | no. `processors_per_run` does nothing |
 | `memory_max` | the rest goes to swap; when that is full, the build is ended | counts memory and swap together. Windows refuses more, so the compiler reports an error, and buildq says why |
 | `memory_high`, `swap_max` | work | do nothing |

@@ -3,6 +3,7 @@
 
 mod brake;
 mod config;
+mod idle;
 mod log;
 #[cfg(feature = "tui")]
 mod panel;

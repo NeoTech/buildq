@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::idle::{too_few, Idle, Meter};
 use crate::pool::Pool;
 use crate::settings::Live;
 use crate::state::{blocked_by_order, key_hash, Blocked, Phase, Shared, SLOTS};
@@ -29,6 +30,10 @@ const REMIND: Duration = Duration::from_secs(60);
 const LOCK_IS_ODD: Duration = Duration::from_secs(5);
 /// A build needs some seconds until its memory shows in the numbers.
 const YOUNG_MS: u64 = 10_000;
+
+pub fn is_young(age_ms: u64) -> bool {
+    age_ms < YOUNG_MS
+}
 
 pub struct Job {
     pub first: bool,
@@ -119,6 +124,9 @@ fn keep(cfg: &Config, job: &Job, guard: &mut Guard) -> Result<Exit, String> {
 
 const PAUSED: &str = "buildq is paused, no new build starts (go on: `buildq set paused off`, or p in `buildq top`)";
 const NO_LOCK: u8 = 1;
+const BRAKED: &str = "the disk or the memory cannot follow: a new build waits until the brake is off";
+/// A wait that is always short, so nobody needs to know.
+const COUNTING: u8 = 11;
 const FROZEN: &str = "another buildq process holds the internal lock; is one frozen? (see buildq --status)";
 
 #[allow(clippy::too_many_arguments)]
@@ -138,6 +146,7 @@ fn wait_for_turn(
         let dots = if short.len() < command.len() { "..." } else { "" };
         format!("{short}{dots} (pid {pid})")
     };
+    let mut processors = Meter::default();
     pool.configure(&live.cfg, false);
     loop {
         if live.look() {
@@ -146,6 +155,7 @@ fn wait_for_turn(
         let cfg = &live.cfg;
         pool.drain_events();
         pool.look_at_heat();
+        let idle = processors.look(cfg);
         let mut only_thread = false;
         let why = match shared.lock().map_err(|e| format!("lock: {e}"))? {
             None => (NO_LOCK, FROZEN.to_string()),
@@ -153,12 +163,15 @@ fn wait_for_turn(
                 let others = shared.others(Some(slot));
                 let running: Vec<_> = others.iter().filter(|(_, r)| r.phase == Phase::Running).collect();
                 let now = sys::now_ms();
-                let young = running.iter().filter(|(_, r)| now.saturating_sub(r.since) < YOUNG_MS).count();
+                let young = running.iter().filter(|(_, r)| is_young(now.saturating_sub(r.since))).count();
                 let need = cfg.min_free.saturating_mul(1 + young as u64);
                 let order = blocked_by_order(pool.record(), &others, &sys::is_stopped);
                 // One build always runs, or nothing would ever go on.
                 let hot = pool.too_hot().filter(|_| !running.is_empty());
+                // The builds that run measure it. A new one would only wait with them.
+                let braked = running.iter().any(|(_, r)| r.braked);
                 let busy = overload(load(cfg), cfg.max_load).filter(|_| !running.is_empty());
+                let few = too_few(idle, cfg.min_free_processors, young).filter(|_| !running.is_empty());
                 match order {
                     _ if cfg.paused => (7, PAUSED.into()),
                     Some(Blocked::Key(s)) => {
@@ -172,9 +185,18 @@ fn wait_for_turn(
                         let (why, until) = hot.unwrap_or_default();
                         (8, format!("{why}: a new build waits until it is {until}"))
                     }
+                    None if braked => (12, BRAKED.into()),
                     None if busy.is_some() => {
                         let (now, limit) = busy.unwrap_or_default();
                         (9, format!("load {now:.1}: a new build waits until it is not above {limit}"))
+                    }
+                    // A second build waits this one moment, or many could start at once.
+                    None if idle == Idle::NotYet && cfg.min_free_processors.is_some() && !running.is_empty() => {
+                        (COUNTING, String::new())
+                    }
+                    None if few.is_some() => {
+                        let (free, needed) = few.unwrap_or_default();
+                        (10, format!("{free:.1} processors are free: a new build waits until there are {needed}"))
                     }
                     None => match available_memory(cfg) {
                         Some(free) if free < need => {
@@ -263,6 +285,9 @@ impl Told {
     }
 
     fn waiting(&mut self, (kind, text): (u8, String)) {
+        if kind == COUNTING {
+            return;
+        }
         if kind != NO_LOCK {
             self.no_lock = None;
         } else if self.no_lock.get_or_insert_with(Instant::now).elapsed() < LOCK_IS_ODD {

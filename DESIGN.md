@@ -169,8 +169,8 @@ held. Every decision is made under one more lock, the mutex. The order is:
 `--first` before the others, then by arrival. The head of the queue starts when
 
 1. fewer than `max_runs` builds run,
-2. no drive is too hot and the load average is not above `max_load`, or no other
-   build runs,
+2. no drive is too hot, the brake is off, the load average is not above `max_load`
+   and `min_free_processors` are idle, or no other build runs,
 3. enough memory is available, and
 4. a thread of the pool is free. For this the running builds above their share
    give one back.
@@ -180,6 +180,13 @@ the ones behind it. Memory: a build needs some seconds until its memory shows.
 So each build that started in the last 10 s counts as one more `min_free_memory`
 that is needed. If memory is short and no build runs, the queue still waits, and
 says so.
+
+The idle processors come from the counters of the whole machine (`/proc/stat`), as
+the mean of 5 s. This sees at once what the pool does not count: test programs,
+containers, compile servers. The load average is a minute late, and by then several
+builds have begun. A build that is younger than 10 s does not show in the numbers
+yet, so it counts as one more `min_free_processors` that is needed. Waiting for the
+disk counts as idle: for a full disk there is the brake, which also stops new builds.
 
 The load average is a limit for the start only, and not a brake for running
 builds: they are a part of the load themselves, and it is a minute late, so

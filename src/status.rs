@@ -2,14 +2,19 @@
 
 use std::fmt::Write;
 
-use crate::brake::{celsius, Level, Limits, Pressure, Thermometer};
+use crate::brake::{celsius, Level, Limits, Pressure};
 use crate::config::Config;
+use crate::idle::Idle;
 use crate::run::{gib, overload};
-use crate::snapshot::{self, Build};
+use crate::snapshot::{self, Build, Meters};
 use crate::sys;
 
 pub fn text(cfg: &Config, error: Option<&str>) -> String {
-    let now = snapshot::take(cfg, &mut Thermometer::default());
+    let mut meters = Meters::default();
+    while meters.processors.look(cfg) == Idle::NotYet {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let now = snapshot::take(cfg, &mut meters);
     let lines = |running: bool| {
         let mut out = String::new();
         let these: Vec<&Build> = now.builds.iter().filter(|b| b.running == running).collect();
@@ -35,7 +40,7 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
         (these.len(), out)
     };
     let ((runs, run_lines), (waits, wait_lines)) = (lines(true), lines(false));
-    let on = if now.builds.iter().any(|b| b.braked) { "ON, no new threads" } else { "off" };
+    let on = if now.builds.iter().any(|b| b.braked) { "ON, no new threads, no second build starts" } else { "off" };
     let pressure = match (cfg.pressure, now.pressure) {
         (_, [None, None]) => "not measured by this kernel, so there is no brake".into(),
         (limits, [io, memory]) => {
@@ -66,6 +71,14 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
             format!("{l:.1}, {over}a new build waits above {limit}")
         }
     };
+    let idle = match (now.idle, cfg.min_free_processors) {
+        (None, _) => "not measured on this system".into(),
+        (Some(n), None) => format!("{n:.1} processors, no limit"),
+        (Some(n), Some(least)) => {
+            let few = if now.too_few.is_some() { "TOO FEW, no second build starts; " } else { "" };
+            format!("{n:.1} processors, {few}a new build beside others needs {least}")
+        }
+    };
     let mut notes = String::new();
     if cfg.paused {
         notes += "PAUSED   no new build starts\n";
@@ -88,6 +101,7 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
         "{notes}threads  {} of {} in use, at most {} for one build while others run or wait\n\
          memory   {free} available, a new build needs {}\npressure {pressure}\nheat     {heat}\n\
          load     {load}\n\
+         idle     {idle}\n\
          running  {runs} of at most {}\n{run_lines}waiting  {waits}\n{wait_lines}",
         now.threads,
         cfg.threads,
