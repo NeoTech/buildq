@@ -17,6 +17,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod system;
@@ -168,6 +171,8 @@ impl Lab {
             // Without `heat` there is no drive.
             .env("BUILDQ_SENSOR_DIR", self.dir.join("sensors"))
             .env("BUILDQ_LOADAVG", self.dir.join("load"))
+            // Without `Processors` nothing is known about them.
+            .env("BUILDQ_PROCSTAT", self.dir.join("stat"))
             .env("BUILDQ_LOG", self.dir.join("runs.log"))
             .envs(self.env.iter().cloned())
             .stdin(Stdio::null());
@@ -360,6 +365,25 @@ fn pressure_brakes_a_running_build_and_lets_it_go_again() {
         lab.until_status("brake off");
         settled(&lab, "threads  4 of 4");
     }
+}
+
+#[test]
+fn no_second_build_starts_while_the_disk_cannot_follow() {
+    let lab = Lab::new("brake-second");
+    lab.pressure("io", 60.0);
+    // Alone it starts.
+    let mut a = lab.sh("until [ -e $DIR/go ]; do sleep 0.02; done");
+    lab.until_status("brake ON, no new threads, no second build starts");
+    let err = lab.dir.join("err");
+    let mut b = lab.cmd(&["true"]);
+    let mut b = Kill(b.stderr(fs::File::create(&err).unwrap()).spawn().unwrap());
+    let want = "buildq: waiting: the disk or the memory cannot follow: a new build waits until the brake is off";
+    until("the reason", || lab.read("err").contains(want));
+    assert!(lab.status().contains("running  1"), "{}", lab.status());
+    lab.pressure("io", 1.0);
+    ok(&mut b);
+    lab.touch("go");
+    ok(&mut a);
 }
 
 #[test]
@@ -599,6 +623,108 @@ fn a_load_that_is_off_or_unknown_stops_nothing() {
     let lab = Lab::new("load-none").set("BUILDQ_MAX_LOAD", 1);
     fs::write(lab.dir.join("load"), "nan x\n").unwrap();
     assert!(lab.status().contains("load     not measured"), "{}", lab.status());
+    start_two(&lab);
+}
+
+/// Counters of 8 processors that go on until this is dropped, as in /proc/stat.
+struct Processors {
+    idle: Arc<AtomicU64>,
+    thread: Option<JoinHandle<()>>,
+}
+
+const END: u64 = u64::MAX;
+
+impl Processors {
+    fn new(lab: &Lab, idle: u64) -> Processors {
+        let file = lab.dir.join("stat");
+        let write = move |busy: u64, idle: u64| {
+            let new = file.with_extension("new");
+            fs::write(&new, format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n{}intr 1\n", "cpu0 1 1\n".repeat(8))).unwrap();
+            fs::rename(&new, &file).unwrap();
+        };
+        let (mut busy, mut free) = (1000, 1000);
+        write(busy, free);
+        let idle = Arc::new(AtomicU64::new(idle));
+        let now = idle.clone();
+        let thread = std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(20));
+            match now.load(Ordering::Relaxed) {
+                END => break,
+                n => (busy, free) = (busy + 8 - n, free + n),
+            }
+            write(busy, free);
+        });
+        Processors { idle, thread: Some(thread) }
+    }
+
+    fn set(&self, idle: u64) {
+        self.idle.store(idle, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Processors {
+    fn drop(&mut self) {
+        self.set(END);
+        let _ = self.thread.take().map(JoinHandle::join);
+    }
+}
+
+#[test]
+fn a_second_build_waits_until_enough_processors_are_free() {
+    let lab = Lab::new("few-processors").set("BUILDQ_MIN_FREE_PROCESSORS", 4);
+    let processors = Processors::new(&lab, 1);
+    let wait = |n: u32| lab.sh(&format!("until [ -e $DIR/go{n} ]; do sleep 0.02; done"));
+    // Alone it starts at once: what keeps them busy may never end.
+    let mut a = wait(1);
+    lab.until_status("running  1");
+    let err = lab.dir.join("err");
+    let mut b = lab.cmd(&["sh", "-c", "until [ -e $DIR/go2 ]; do sleep 0.02; done"]);
+    let mut b = Kill(b.stderr(fs::File::create(&err).unwrap()).spawn().unwrap());
+    // The first one is young: its needs do not show yet, so they count too.
+    until("the reason", || {
+        lab.read("err").contains("buildq: waiting: 1.0 processors are free: a new build waits until")
+    });
+    let status = lab.status();
+    assert!(status.contains("running  1") && status.contains("waiting  1"), "{status}");
+    let want = "idle     1.0 processors, TOO FEW, no second build starts; a new build beside others needs 4";
+    assert!(status.contains(want), "{status}");
+    processors.set(8);
+    lab.until_status("running  2");
+    lab.touch("go1");
+    lab.touch("go2");
+    ok(&mut a);
+    ok(&mut b);
+}
+
+#[test]
+fn builds_that_come_together_do_not_all_start_together() {
+    // Enough for one more, and not for two: the numbers never show the new ones.
+    let lab = Lab::new("idle-herd").set("BUILDQ_MIN_FREE_PROCESSORS", 3);
+    let _processors = Processors::new(&lab, 7);
+    let mut all: Vec<_> = (0..4).map(|_| lab.sh("until [ -e $DIR/go ]; do sleep 0.02; done")).collect();
+    lab.until_status("running  2");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(lab.status().contains("running  2"), "{}", lab.status());
+    lab.touch("go");
+    all.iter_mut().for_each(ok);
+}
+
+#[test]
+fn free_processors_that_are_off_or_unknown_stop_nothing() {
+    let start_two = |lab: &Lab| {
+        let mut both = [1, 2].map(|_| lab.sh("until [ -e $DIR/go ]; do sleep 0.02; done"));
+        lab.until_status("running  2");
+        lab.touch("go");
+        both.iter_mut().for_each(ok);
+    };
+    let lab = Lab::new("idle-off").set("BUILDQ_MIN_FREE_PROCESSORS", "off");
+    let processors = Processors::new(&lab, 0);
+    assert!(lab.status().contains("idle     0.0 processors, no limit"), "{}", lab.status());
+    start_two(&lab);
+    drop(processors);
+    let lab = Lab::new("idle-none").set("BUILDQ_MIN_FREE_PROCESSORS", 8);
+    fs::write(lab.dir.join("stat"), "cpu  1 2 x\n").unwrap();
+    assert!(lab.status().contains("idle     not measured"), "{}", lab.status());
     start_two(&lab);
 }
 
@@ -1173,6 +1299,7 @@ fn set_keeps_the_file_the_link_and_the_changes_of_others() {
         ("min_free_memory", "1M"),
         ("max_load", "12.5"),
         ("processors_per_run", "3"),
+        ("min_free_processors", "2"),
         ("max_threads_per_run", "1"),
         ("paused", "off"),
     ];

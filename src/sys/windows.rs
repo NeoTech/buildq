@@ -124,6 +124,7 @@ pub fn no_effect(setting: &str) -> Option<&'static str> {
             Some("Windows tells memory pressure in levels, so only `off` counts")
         }
         "memory_high" => Some("Windows cannot slow a build down for its memory"),
+        "min_free_processors" => Some("buildq cannot count the free processors on Windows yet"),
         "processors_per_run" => Some("buildq cannot do this on Windows yet"),
         "max_load" => Some("Windows has no load average"),
         "swap_max" => Some("on Windows, memory_max counts memory and swap together"),
@@ -180,6 +181,11 @@ pub fn pressure() -> [Option<Pressure>; 2] {
         })
     });
     [None, level.map(Pressure::Level)]
+}
+
+/// See `no_effect`.
+pub fn processor_times() -> Option<super::ProcessorTimes> {
+    None
 }
 
 /// Windows has no such number.

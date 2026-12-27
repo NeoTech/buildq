@@ -19,12 +19,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Sparkline, Table};
 use ratatui::{Frame, Terminal};
 
-use crate::brake::{celsius, Limits, Pressure, Thermometer};
+use crate::brake::{celsius, Limits, Pressure};
 use crate::config::{environment, fixed_by, Config};
 use crate::panel::{After, Panel};
 use crate::run::{gib, overload};
 use crate::settings::{self, Live};
-use crate::snapshot::{self, clean, Build, Finished, Snapshot, Steps};
+use crate::snapshot::{self, clean, Build, Finished, Meters, Snapshot, Steps};
 use crate::status::{heat_marks, marks, percent};
 use crate::sys::{self, Exit, Stops};
 
@@ -218,7 +218,11 @@ impl View {
             let text = format!("load {now:.1}: no second build starts until it is not above {limit}");
             lines.push(Line::styled(text, BOLD.fg(Color::Red)));
         }
-        let load = self.now.load.map_or("-".into(), |[a, b, c]| format!("{a:.2} {b:.2} {c:.2}"));
+        if let Some((free, needed)) = self.now.too_few {
+            let text = format!("{free:.1} processors free: no second build starts until there are {needed}");
+            lines.push(Line::styled(text, BOLD.fg(Color::Red)));
+        }
+        let load = self.now.load.map_or("-".into(), |[a, b, c]| format!("{a:.1} {b:.1} {c:.1}"));
         lines.extend(self.notices.iter().map(|n| Line::styled(n.clone(), BOLD.fg(Color::Red))));
         lines.extend([
             Line::from(vec![
@@ -232,6 +236,9 @@ impl View {
                 gap(),
                 Span::raw("waiting "),
                 bold(self.waiting().len().to_string()),
+                gap(),
+                Span::raw("idle "),
+                bold(self.now.idle.map_or("-".into(), |n| format!("{n:.0}"))),
                 gap(),
                 Span::raw("load "),
                 Span::styled(load, if over.is_some() { BOLD.fg(Color::Red) } else { BOLD }),
@@ -297,7 +304,9 @@ impl View {
         let edge = if low { 1 } else { 2 };
         let one = edge + 1;
         let hot = self.too_hot() && self.now.temperature.is_some();
-        let lines = 3 + self.notices.len() + usize::from(self.paused) + usize::from(hot);
+        let busy =
+            usize::from(overload(self.now.load, self.max_load).is_some()) + usize::from(self.now.too_few.is_some());
+        let lines = 3 + self.notices.len() + usize::from(self.paused) + usize::from(hot) + busy;
         let header = if low { take(1, lines) } else { take(lines + 2, lines + 2) };
         let footer = if self.live && height >= 8 { take(1, 1) } else { 0 };
         // First a little for each important box, then what it wants.
@@ -552,7 +561,7 @@ struct Collector {
     scanned_pids: Vec<i32>,
     bar_since: Option<Instant>,
     log_seen: Option<(u64, std::time::SystemTime)>,
-    meter: Thermometer,
+    meters: Meters,
     folder: PathBuf,
 }
 
@@ -577,7 +586,7 @@ impl Collector {
             scanned_pids: Vec::new(),
             bar_since: None,
             log_seen: None,
-            meter: Thermometer::default(),
+            meters: Meters::default(),
             folder,
         }
     }
@@ -595,7 +604,7 @@ impl Collector {
         if let Some(e) = &self.live.error {
             v.notices.insert(0, format!("MISTAKE in the config file, old values stay: {}", clean(e)));
         }
-        v.now = snapshot::take(cfg, &mut self.meter);
+        v.now = snapshot::take(cfg, &mut self.meters);
         let other = v.now.builds.iter().filter(|b| b.running && b.pool != 0 && b.pool != cfg.threads).count();
         if other > 0 {
             v.notices.push(format!("{other} running builds still use another pool size"));
@@ -905,6 +914,8 @@ mod tests {
                 pressure: [Some(r), Some(r)],
                 temperature: Some(47.8),
                 load: Some([1.0, 2.0, 3.0]),
+                idle: Some(14.6),
+                too_few: None,
             },
             finished: vec![done(0), done(101)],
             pool: 16,
@@ -1074,12 +1085,21 @@ mod tests {
     fn a_load_above_the_limit_is_easy_to_see() {
         let mut v = view(1, 1);
         let t = at(&v, 80, 15);
-        has(&t, &["load 1.00 2.00 3.00"]);
+        has(&t, &["load 1.0 2.0 3.0"]);
         assert!(!t.contains("no second build"), "{t}");
         v.now.load = Some([50.26, 40.0, 30.0]);
-        has(&at(&v, 80, 15), &["load 50.3: no second build starts until it is not above 32", "load 50.26 40.00"]);
+        has(&at(&v, 80, 15), &["load 50.3: no second build starts until it is not above 32", "load 50.3 40.0 30.0"]);
         v.max_load = None;
         assert!(!at(&v, 80, 15).contains("no second build"));
+        v.now.too_few = Some((2.25, 6));
+        has(
+            &at(&v, 80, 24),
+            &[
+                "2.2 processors free: no second build starts until there are 6",
+                "idle 15   load 50.3 40.0 30.0",
+                "brake off",
+            ],
+        );
         (v.now.load, v.max_load) = (None, Some(32.0));
         has(&at(&v, 80, 15), &["load -"]);
     }

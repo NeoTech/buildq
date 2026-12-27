@@ -31,6 +31,9 @@ pub struct Config {
     /// A second build starts only when the load average of the last minute is not
     /// above this. None: no limit.
     pub max_load: Option<f64>,
+    /// A second build starts only when this many processors have nothing to do.
+    /// None: no limit.
+    pub min_free_processors: Option<usize>,
     /// How many processors one build sees. None: all of them.
     pub processors_per_run: Option<usize>,
     /// Put each build in its own systemd scope.
@@ -51,6 +54,8 @@ pub struct Config {
     pub top_filter: String,
     /// A file with memory numbers, for tests. None: ask the system.
     pub meminfo: Option<PathBuf>,
+    /// A file like /proc/stat, for tests. None: ask the system.
+    pub procstat: Option<PathBuf>,
     /// A file like /proc/loadavg, for tests. None: ask the system.
     pub loadavg: Option<PathBuf>,
     /// The config file, if there is a place for one.
@@ -79,6 +84,7 @@ const KEYS: &[(&str, &str)] = &[
     ("max_runs", "BUILDQ_MAX_RUNS"),
     ("min_free_memory", "BUILDQ_MIN_FREE_MEMORY"),
     ("max_load", "BUILDQ_MAX_LOAD"),
+    ("min_free_processors", "BUILDQ_MIN_FREE_PROCESSORS"),
     ("processors_per_run", "BUILDQ_PROCESSORS_PER_RUN"),
     ("scope", "BUILDQ_SCOPE"),
     ("cpu_weight", "BUILDQ_CPU_WEIGHT"),
@@ -92,6 +98,7 @@ const KEYS: &[(&str, &str)] = &[
     ("top_filter", "BUILDQ_TOP_FILTER"),
     ("meminfo", "BUILDQ_MEMINFO"),
     ("loadavg", "BUILDQ_LOADAVG"),
+    ("procstat", "BUILDQ_PROCSTAT"),
 ];
 
 /// What the machine looks like; separate so that tests can choose it.
@@ -230,6 +237,7 @@ impl Config {
             min_free: machine.memory / 10,
             // Up to here the work still goes on well; far above it, everything is slow.
             max_load: Some(machine.processors.max(1) as f64 * 2.0),
+            min_free_processors: Some(0),
             processors_per_run: None,
             scope: true,
             cpu_weight: 50,
@@ -243,6 +251,7 @@ impl Config {
             top_filter: String::new(),
             meminfo: None,
             loadavg: None,
+            procstat: None,
             file,
             written: [None; 2],
             notes: Vec::new(),
@@ -303,6 +312,12 @@ impl Config {
             c.per_run = c.threads.div_ceil(3).max(2);
         }
         c.per_run = c.per_run.min(c.threads);
+        c.min_free_processors = c.min_free_processors.map(|n| match n {
+            // Half of what one build takes: the builds that run give threads back
+            // to a new one, but test programs and containers do not.
+            0 => c.per_run.div_ceil(2),
+            n => n.min(processors),
+        });
         if c.max_runs == 0 {
             c.max_runs = (c.threads / 4).clamp(2, 8);
         }
@@ -345,6 +360,9 @@ impl Config {
             "max_runs" => self.max_runs = number(v, 1, MAX_THREADS)?,
             "min_free_memory" => self.min_free = size(v, m.memory)?.unwrap_or(0),
             "max_load" => self.max_load = load(v)?,
+            "min_free_processors" => {
+                self.min_free_processors = if v == "off" { None } else { Some(number(v, 1, MAX_THREADS)?) }
+            }
             "processors_per_run" => {
                 self.processors_per_run = if v == "off" { None } else { Some(number(v, 1, MAX_THREADS)?) }
             }
@@ -360,6 +378,7 @@ impl Config {
             "top_filter" => self.top_filter = v.into(),
             "meminfo" => self.meminfo = Some(PathBuf::from(v)),
             "loadavg" => self.loadavg = Some(PathBuf::from(v)),
+            "procstat" => self.procstat = Some(PathBuf::from(v)),
             _ => return Err(format!("unknown setting `{key}`")),
         }
         Ok(())
@@ -463,6 +482,20 @@ mod tests {
         for bad in ["0", "0.9", "-3", "nan", "inf", "100001", "high"] {
             let e = cfg(&format!("max_load = {bad}"), &[]).unwrap_err();
             assert!(e.contains("max_load") && e.contains("load average"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_processors_that_must_be_free() {
+        let free = |text: &str| cfg(text, &[]).map(|c| c.min_free_processors);
+        // 16 threads, so at most 6 for one build.
+        assert_eq!(free(""), Ok(Some(3)));
+        assert_eq!(free("max_threads_per_run = 1"), Ok(Some(1)));
+        assert_eq!(free("min_free_processors = 5"), Ok(Some(5)));
+        assert_eq!(free("min_free_processors = 1000"), Ok(Some(16)), "more could never be free");
+        assert_eq!(free("min_free_processors = off"), Ok(None));
+        for bad in ["0", "-1", "some"] {
+            assert!(free(&format!("min_free_processors = {bad}")).unwrap_err().contains("min_free_processors"));
         }
     }
 

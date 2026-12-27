@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::brake::{self, Limits, Pressure, Thermometer};
 use crate::config::Config;
+use crate::idle::{too_few, Idle, Meter};
 use crate::run::{self, available_memory};
 use crate::state::{Phase, Shared};
 use crate::sys::{self, Process};
@@ -45,6 +46,17 @@ pub struct Snapshot {
     pub temperature: Option<f64>,
     /// The load averages of 1, 5 and 15 minutes.
     pub load: Option<[f64; 3]>,
+    /// Processors that have nothing to do, and how many a new build needs, if that
+    /// is more.
+    pub idle: Option<f64>,
+    pub too_few: Option<(f64, usize)>,
+}
+
+/// What needs more than one look to give a value.
+#[derive(Default)]
+pub struct Meters {
+    drives: Thermometer,
+    pub processors: Meter,
 }
 
 impl Snapshot {
@@ -56,7 +68,7 @@ impl Snapshot {
     }
 }
 
-pub fn take(cfg: &Config, meter: &mut Thermometer) -> Snapshot {
+pub fn take(cfg: &Config, meters: &mut Meters) -> Snapshot {
     let shared = Shared::look(&cfg.dir);
     let mut all = shared.as_ref().map(|s| s.others(None)).unwrap_or_default();
     all.sort_by_key(|(_, r)| (r.phase == Phase::Waiting, r.phase == Phase::Waiting && !r.first, r.seq));
@@ -87,12 +99,20 @@ pub fn take(cfg: &Config, meter: &mut Thermometer) -> Snapshot {
         });
     }
     let taken = shared.as_ref().map_or(0, |s| s.tokens_taken(cfg.threads));
+    let idle = meters.processors.look(cfg);
+    let young = builds.iter().filter(|b| b.running && run::is_young(b.age.saturating_mul(1000))).count();
+    let runs = builds.iter().any(|b| b.running);
     Snapshot {
+        idle: match idle {
+            Idle::Processors(n) => Some(n),
+            _ => None,
+        },
+        too_few: too_few(idle, cfg.min_free_processors, young).filter(|_| runs),
         builds,
         threads: taken.saturating_sub(unused),
         free: available_memory(cfg),
         pressure: brake::read(cfg.pressure_dir.as_deref()),
-        temperature: meter.read(cfg.sensor_dir.as_deref(), now),
+        temperature: meters.drives.read(cfg.sensor_dir.as_deref(), now),
         load: run::load(cfg),
     }
 }

@@ -88,6 +88,27 @@ pub fn load_line(text: &str) -> Option<[f64; 3]> {
     Some([words.next()??, words.next()??, words.next()??])
 }
 
+/// Time of all processors together since the machine started, in any unit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProcessorTimes {
+    pub processors: usize,
+    pub all: u64,
+    pub idle: u64,
+}
+
+/// The same from a text like /proc/stat.
+pub fn processor_lines(text: &str) -> Option<ProcessorTimes> {
+    let first = text.lines().next()?.strip_prefix("cpu ")?;
+    // user nice system idle iowait irq softirq steal; the two behind them are
+    // already a part of user and nice.
+    let times = first.split_whitespace().take(8).map(|w| w.parse::<u64>().ok()).collect::<Option<Vec<_>>>()?;
+    // A processor whose program waits for the disk can do something else.
+    let idle = times.get(3)?.checked_add(*times.get(4)?)?;
+    let all = times.iter().try_fold(0u64, |sum, t| sum.checked_add(*t))?;
+    let processors = text.lines().skip(1).take_while(|l| l.starts_with("cpu")).count();
+    (processors > 0).then_some(ProcessorTimes { processors, all, idle })
+}
+
 /// Exit codes for a command that did not start, the same as those of `env`.
 fn code_for(e: &std::io::Error) -> i32 {
     if e.kind() == std::io::ErrorKind::NotFound {
