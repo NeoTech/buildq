@@ -163,8 +163,10 @@ held. Every decision is made under one more lock, the mutex. The order is:
 `--first` before the others, then by arrival. The head of the queue starts when
 
 1. fewer than `max_runs` builds run,
-2. enough memory is available, and
-3. a thread of the pool is free. For this the running builds above their share
+2. no drive is too hot and the load average is not above `max_load`, or no other
+   build runs,
+3. enough memory is available, and
+4. a thread of the pool is free. For this the running builds above their share
    give one back.
 
 A build that waits for its key, or that is stopped with Ctrl-Z, does not hold up
@@ -172,6 +174,15 @@ the ones behind it. Memory: a build needs some seconds until its memory shows.
 So each build that started in the last 10 s counts as one more `min_free_memory`
 that is needed. If memory is short and no build runs, the queue still waits, and
 says so.
+
+The load average is a limit for the start only, and not a brake for running
+builds: they are a part of the load themselves, and it is a minute late, so
+threads would go away and come back in waves. Linux also measures pressure for the
+processor, but on a machine that builds all day some program always waits for a
+processor, so that number does not tell a full machine from an overloaded one. The
+rule "or no other build runs" makes the limit safe: a load that buildq did not
+cause, and that may never end, slows the queue down to one build at a time and
+cannot stop it.
 
 ## 6. Two processes, so that nothing is left over
 

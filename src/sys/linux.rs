@@ -54,10 +54,9 @@ pub fn pressure() -> [Option<Pressure>; 2] {
     brake::read_files(Path::new("/proc/pressure"))
 }
 
-#[cfg(feature = "tui")]
-pub fn load() -> Option<String> {
-    let text = std::fs::read_to_string("/proc/loadavg").ok()?;
-    Some(text.split(' ').take(3).collect::<Vec<_>>().join(" "))
+/// The load averages of 1, 5 and 15 minutes.
+pub fn load() -> Option<[f64; 3]> {
+    super::load_line(&std::fs::read_to_string("/proc/loadavg").ok()?)
 }
 
 /// The folder that the system makes for the running programs of this user.

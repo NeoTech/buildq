@@ -32,6 +32,7 @@ fn buildq(dir: &Path, args: &[&str]) -> Command {
         .env("BUILDQ_DIR", dir.join("state"))
         .env("BUILDQ_LOG", dir.join("runs.log"))
         .env("BUILDQ_SENSOR_DIR", dir.join("sensors"))
+        .env("BUILDQ_LOADAVG", dir.join("load"))
         .env("TERM", "xterm-256color")
         .env("COLUMNS", "100")
         .stdin(Stdio::null());

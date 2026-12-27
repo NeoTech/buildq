@@ -78,7 +78,7 @@ pub struct Setting {
 const NOW: &str = "running builds, in about 3 s";
 const NEXT: &str = "builds that start later";
 
-pub const SETTINGS: [Setting; 10] = [
+pub const SETTINGS: [Setting; 11] = [
     Setting { name: "threads", when: NOW, step: 1 },
     Setting { name: "max_threads_per_run", when: NOW, step: 1 },
     Setting { name: "disk_pressure_high", when: NOW, step: 5 },
@@ -89,6 +89,7 @@ pub const SETTINGS: [Setting; 10] = [
     Setting { name: "disk_temp_low", when: NOW, step: 1 },
     Setting { name: "max_runs", when: NEXT, step: 1 },
     Setting { name: "min_free_memory", when: NEXT, step: 1 },
+    Setting { name: "max_load", when: NEXT, step: 1 },
 ];
 
 /// The value now, written as in the file.
@@ -110,6 +111,7 @@ pub fn value(cfg: &Config, name: &str) -> String {
             b if b % (1 << 30) == 0 => format!("{}G", b >> 30),
             b => format!("{}M", b >> 20),
         },
+        "max_load" => mark(cfg.max_load),
         "paused" => if cfg.paused { "on" } else { "off" }.into(),
         _ => String::new(),
     }
@@ -371,6 +373,8 @@ mod tests {
             "disk_temp_high = 60\ndisk_temp_low = 50",
             "disk_pressure_low = 1\ndisk_pressure_high = 100",
             "min_free_memory = 10%",
+            "max_load = off",
+            "max_load = 40",
             "unknown = 1",
         ] {
             assert_eq!(ok(good), Ok(()), "{good}");
@@ -389,6 +393,7 @@ mod tests {
             ("disk_temp_high = 68", "disk_temp_low"),
             ("disk_temp_high = 200", "temperature"),
             ("min_free_memory = 65G", "min_free_memory"),
+            ("max_load = 0", "load average"),
             ("paused = maybe", "on"),
         ] {
             let e = ok(bad).unwrap_err();

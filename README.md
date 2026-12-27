@@ -85,6 +85,7 @@ Put `buildq` before each build, in every terminal:
     memory   21.4 GiB available, a new build needs 3.1 GiB
     pressure disk 1.2%, memory 0.0%; brake off (on at 20%, off below 5%)
     heat     disk 47 C, brake off (on at 75 C, off below 68 C)
+    load     11.8, a new build waits above 32
     running  2 of at most 4
       pid 4242     0:02:10  threads 5  cargo test
       pid 4310     0:00:31  threads 4  cargo build --release
@@ -172,6 +173,7 @@ the others.
 | `disk_temp_high`, `disk_temp_low` | `BUILDQ_DISK_TEMP_HIGH`, `..._LOW` | `75`, `68` | the brake for a hot drive, in degrees Celsius from 20 to 110: on at the high value, off below the low one; high = `off` for no brake. Only on Linux | set, running and waiting builds |
 | `max_runs` | `BUILDQ_MAX_RUNS` | a quarter of `threads`, from 2 to 8 | most builds at once; never more than `threads` | set, builds that start later |
 | `min_free_memory` | `BUILDQ_MIN_FREE_MEMORY` | `10%` | a new build starts only with this much free memory | set, builds that start later |
+| `max_load` | `BUILDQ_MAX_LOAD` | twice the number of processors | while a build runs, a new one starts only when the load average of the last minute is not above this; `off` for no limit. Not on Windows | set, builds that start later |
 | `paused` | `BUILDQ_PAUSED` | `off` | with `on`, no new build starts | set, waiting builds |
 | `scope` | `BUILDQ_SCOPE` | `on` | put each build in its own systemd scope, for the next four settings | builds that start later |
 | `cpu_weight` | `BUILDQ_CPU_WEIGHT` | `50` | share of the processor when it is full; normal programs have 100 | builds that start later |
@@ -253,6 +255,26 @@ want to write. So buildq reads the temperature of the drives each 5 s:
 - Some drives get slow below 75 C, others only above 80 C. The data sheet of the
   drive, or `nvme id-ctrl` (the line `wctemp`, in kelvin), says where it begins.
 
+## When the processors have too much to do
+
+The pool counts the threads of compilers. Test programs, containers and programs
+that somebody started without buildq are not in it. So buildq also looks at the
+load average of the last minute, which counts everything on the machine:
+
+- **Above `max_load`** (twice the number of processors) no new build starts while
+  another one runs. Builds that run go on, with all their threads. One build can
+  always run, so the queue never stands still because of other programs.
+- **At `max_load` or below**, waiting builds start.
+
+`--status`, the view and the messages of a build say for example
+`load 52.3: a new build waits until it is not above 48`.
+
+- The number is slow: it needs about a minute to show that something began or
+  ended. Two builds that wait can start together when it falls.
+- Programs that run at a low priority (`nice`) count as much as all others. If you
+  have many of those on purpose, set `max_load` higher.
+- On Linux, programs that wait for the disk count too.
+
 ## On macOS
 
 Everything above works the same, with these differences:
@@ -286,7 +308,7 @@ Everything above works the same, with these differences:
 | Disk pressure | measured, with a brake | not measured, so there is no brake for the disk. The settings `disk_pressure_*` do nothing |
 | Temperature of a drive | measured, with a brake | not read, so there is no brake. The settings `disk_temp_*` do nothing |
 | Memory pressure | in percent | Windows says when memory is low (the brake is on) and when there is plenty (builds may grow). Between the two, builds are careful. Of `memory_pressure_high` only `off` counts |
-| Load average | in `buildq top` | shown as `-`; Windows has none |
+| Load average | measured, with a limit for new builds | Windows has none. `max_load` does nothing |
 | `memory_max` | the rest goes to swap; when that is full, the build is ended | counts memory and swap together. Windows refuses more, so the compiler reports an error, and buildq says why |
 | `memory_high`, `swap_max` | work | do nothing |
 | `cpu_weight` | 1 to 10000 | Windows knows 9 steps; 100 is the middle one, 50 is step 2 |

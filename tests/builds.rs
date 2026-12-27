@@ -102,6 +102,13 @@ impl Lab {
         fs::rename(drive.join("new"), drive.join("temp1_input")).unwrap();
     }
 
+    /// A load average in the format of /proc/loadavg. Without it, no load is known.
+    fn load(&self, minute: f64) {
+        let new = self.dir.join("load.new");
+        fs::write(&new, format!("{minute:.2} 1.00 1.00 3/900 4242\n")).unwrap();
+        fs::rename(new, self.dir.join("load")).unwrap();
+    }
+
     /// Forget the steps that have ended, so that `peak` begins again from now.
     fn peak_from_here(&self, mut act: impl FnMut()) -> i32 {
         let lines = self.read("log").lines().count();
@@ -160,6 +167,7 @@ impl Lab {
             .env("BUILDQ_PRESSURE_DIR", self.dir.join("pressure"))
             // Without `heat` there is no drive.
             .env("BUILDQ_SENSOR_DIR", self.dir.join("sensors"))
+            .env("BUILDQ_LOADAVG", self.dir.join("load"))
             .env("BUILDQ_LOG", self.dir.join("runs.log"))
             .envs(self.env.iter().cloned())
             .stdin(Stdio::null());
@@ -542,6 +550,56 @@ fn a_new_build_waits_for_memory_and_says_so() {
     fs::write(&file, "MemAvailable: 4194304 kB\n").unwrap();
     ok(&mut a);
     assert!(lab.has("ran"));
+}
+
+#[test]
+fn while_the_load_is_high_one_build_runs_and_the_next_one_waits() {
+    let lab = Lab::new("load").set("BUILDQ_MAX_LOAD", 8);
+    lab.load(30.0);
+    let wait = |n: u32| lab.sh(&format!("until [ -e $DIR/go{n} ]; do sleep 0.02; done"));
+    // Alone it starts: the load may come from something that never ends.
+    let mut a = wait(1);
+    lab.until_status("running  1");
+    let err = lab.dir.join("err");
+    let mut b = lab.cmd(&["sh", "-c", "until [ -e $DIR/go2 ]; do sleep 0.02; done"]);
+    let mut b = Kill(b.stderr(fs::File::create(&err).unwrap()).spawn().unwrap());
+    let want = "buildq: waiting: load 30.0: a new build waits until it is not above 8";
+    until("the reason", || lab.read("err").contains(want));
+    std::thread::sleep(Duration::from_secs(1));
+    let status = lab.status();
+    assert!(status.contains("running  1") && status.contains("waiting  1"), "{status}");
+    assert!(status.contains("load     30.0, TOO HIGH, no second build starts; a new build waits above 8"), "{status}");
+    // The first one ends, and the next one is then alone.
+    lab.touch("go1");
+    ok(&mut a);
+    lab.until_status("waiting  0");
+    let mut c = wait(3);
+    lab.until_status("waiting  1");
+    // At the limit is not above it.
+    lab.load(8.0);
+    lab.until_status("running  2");
+    lab.touch("go2");
+    lab.touch("go3");
+    ok(&mut b);
+    ok(&mut c);
+}
+
+#[test]
+fn a_load_that_is_off_or_unknown_stops_nothing() {
+    let start_two = |lab: &Lab| {
+        let mut both = [1, 2].map(|_| lab.sh("until [ -e $DIR/go ]; do sleep 0.02; done"));
+        lab.until_status("running  2");
+        lab.touch("go");
+        both.iter_mut().for_each(ok);
+    };
+    let lab = Lab::new("load-off").set("BUILDQ_MAX_LOAD", "off");
+    lab.load(500.0);
+    assert!(lab.status().contains("load     500.0, no limit"), "{}", lab.status());
+    start_two(&lab);
+    let lab = Lab::new("load-none").set("BUILDQ_MAX_LOAD", 1);
+    fs::write(lab.dir.join("load"), "nan x\n").unwrap();
+    assert!(lab.status().contains("load     not measured"), "{}", lab.status());
+    start_two(&lab);
 }
 
 /// Windows has no Ctrl-Z that stops a program.
@@ -1113,6 +1171,7 @@ fn set_keeps_the_file_the_link_and_the_changes_of_others() {
         ("disk_temp_high", "80"),
         ("disk_temp_low", "70"),
         ("min_free_memory", "1M"),
+        ("max_load", "12.5"),
         ("max_threads_per_run", "1"),
         ("paused", "off"),
     ];

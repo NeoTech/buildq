@@ -22,7 +22,7 @@ use ratatui::{Frame, Terminal};
 use crate::brake::{celsius, Limits, Pressure, Thermometer};
 use crate::config::{environment, fixed_by, Config};
 use crate::panel::{After, Panel};
-use crate::run::gib;
+use crate::run::{gib, overload};
 use crate::settings::{self, Live};
 use crate::snapshot::{self, clean, Build, Finished, Snapshot, Steps};
 use crate::status::{heat_marks, marks, percent};
@@ -63,7 +63,7 @@ struct View {
     ask_pause: bool,
     /// The answer to the last key.
     message: String,
-    load: String,
+    max_load: Option<f64>,
     disk_free: Option<u64>,
     /// This system never tells the pressure on the disk.
     disk_unknown: bool,
@@ -213,6 +213,12 @@ impl View {
             let text = format!("disk {}, brake ON ({})", celsius(t), heat_marks(self.disk_temp));
             lines.push(Line::styled(text, BOLD.fg(Color::Red)));
         }
+        let over = overload(self.now.load, self.max_load);
+        if let Some((now, limit)) = over {
+            let text = format!("load {now:.1}: no second build starts until it is not above {limit}");
+            lines.push(Line::styled(text, BOLD.fg(Color::Red)));
+        }
+        let load = self.now.load.map_or("-".into(), |[a, b, c]| format!("{a:.2} {b:.2} {c:.2}"));
         lines.extend(self.notices.iter().map(|n| Line::styled(n.clone(), BOLD.fg(Color::Red))));
         lines.extend([
             Line::from(vec![
@@ -228,7 +234,7 @@ impl View {
                 bold(self.waiting().len().to_string()),
                 gap(),
                 Span::raw("load "),
-                bold(self.load.clone()),
+                Span::styled(load, if over.is_some() { BOLD.fg(Color::Red) } else { BOLD }),
             ]),
             Line::from(
                 [
@@ -584,6 +590,7 @@ impl Collector {
         let cfg = &self.live.cfg;
         (v.pool, v.per_run, v.max_runs) = (cfg.threads, cfg.per_run, cfg.max_runs);
         (v.pressure, v.disk_temp, v.paused) = (cfg.pressure, cfg.disk_temp, cfg.paused);
+        v.max_load = cfg.max_load;
         v.notices = cfg.notes.clone();
         if let Some(e) = &self.live.error {
             v.notices.insert(0, format!("MISTAKE in the config file, old values stay: {}", clean(e)));
@@ -593,7 +600,6 @@ impl Collector {
         if other > 0 {
             v.notices.push(format!("{other} running builds still use another pool size"));
         }
-        v.load = sys::load().unwrap_or("-".into());
         v.disk_unknown = !sys::MEASURES_DISK && v.now.pressure.first().is_none_or(Option::is_none);
         v.disk_free = sys::disk_free(&self.folder);
 
@@ -898,6 +904,7 @@ mod tests {
                 free: Some(5 << 30),
                 pressure: [Some(r), Some(r)],
                 temperature: Some(47.8),
+                load: Some([1.0, 2.0, 3.0]),
             },
             finished: vec![done(0), done(101)],
             pool: 16,
@@ -905,7 +912,7 @@ mod tests {
             max_runs: 4,
             pressure: [Some(Limits { high: 20.0, low: 5.0 }); 2],
             disk_temp: Some(Limits { high: 75.0, low: 68.0 }),
-            load: "1.00 2.00 3.00".into(),
+            max_load: Some(32.0),
             disk_free: Some(100 << 30),
             thread_bars: (0..400).map(|i| i % 16).collect(),
             disk_bars: [0, 40, 500].into(),
@@ -1061,6 +1068,20 @@ mod tests {
         assert!(!at(&v, 80, 15).contains("brake ON"));
         v.now.temperature = None;
         assert!(!at(&v, 80, 15).contains(" C"));
+    }
+
+    #[test]
+    fn a_load_above_the_limit_is_easy_to_see() {
+        let mut v = view(1, 1);
+        let t = at(&v, 80, 15);
+        has(&t, &["load 1.00 2.00 3.00"]);
+        assert!(!t.contains("no second build"), "{t}");
+        v.now.load = Some([50.26, 40.0, 30.0]);
+        has(&at(&v, 80, 15), &["load 50.3: no second build starts until it is not above 32", "load 50.26 40.00"]);
+        v.max_load = None;
+        assert!(!at(&v, 80, 15).contains("no second build"));
+        (v.now.load, v.max_load) = (None, Some(32.0));
+        has(&at(&v, 80, 15), &["load -"]);
     }
 
     #[test]

@@ -124,6 +124,7 @@ pub fn no_effect(setting: &str) -> Option<&'static str> {
             Some("Windows tells memory pressure in levels, so only `off` counts")
         }
         "memory_high" => Some("Windows cannot slow a build down for its memory"),
+        "max_load" => Some("Windows has no load average"),
         "swap_max" => Some("on Windows, memory_max counts memory and swap together"),
         _ => None,
     }
@@ -176,8 +177,7 @@ pub fn pressure() -> [Option<Pressure>; 2] {
 }
 
 /// Windows has no such number.
-#[cfg(feature = "tui")]
-pub fn load() -> Option<String> {
+pub fn load() -> Option<[f64; 3]> {
     None
 }
 
