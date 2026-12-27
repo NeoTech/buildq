@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::brake::{self, Limits, Pressure, Thermometer};
 use crate::config::Config;
-use crate::run::available_memory;
+use crate::run::{self, available_memory};
 use crate::state::{Phase, Shared};
 use crate::sys::{self, Process};
 
@@ -43,6 +43,8 @@ pub struct Snapshot {
     pub pressure: [Option<Pressure>; 2],
     /// Of the hottest drive, in degrees Celsius.
     pub temperature: Option<f64>,
+    /// The load averages of 1, 5 and 15 minutes.
+    pub load: Option<[f64; 3]>,
 }
 
 impl Snapshot {
@@ -91,6 +93,7 @@ pub fn take(cfg: &Config, meter: &mut Thermometer) -> Snapshot {
         free: available_memory(cfg),
         pressure: brake::read(cfg.pressure_dir.as_deref()),
         temperature: meter.read(cfg.sensor_dir.as_deref(), now),
+        load: run::load(cfg),
     }
 }
 

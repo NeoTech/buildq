@@ -93,12 +93,11 @@ pub fn pressure() -> [Option<Pressure>; 2] {
     [None, level.map(Pressure::Level)]
 }
 
-#[cfg(feature = "tui")]
-pub fn load() -> Option<String> {
+/// The load averages of 1, 5 and 15 minutes.
+pub fn load() -> Option<[f64; 3]> {
     let mut l = [0f64; 3];
     let n = unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
-    let [a, b, c] = l;
-    (n == 3).then(|| format!("{a:.2} {b:.2} {c:.2}"))
+    (n == 3).then_some(l)
 }
 
 /// macOS has no such folder.
@@ -523,8 +522,7 @@ mod tests {
         let (total, free) = (total_memory().unwrap(), available_memory().unwrap());
         assert!(total >= 1 << 30 && free > 0 && free <= total, "{free} of {total}");
         assert!(matches!(pressure(), [None, Some(Pressure::Level(_))]));
-        #[cfg(feature = "tui")]
-        assert_eq!(load().unwrap().split(' ').filter(|n| n.parse::<f64>().is_ok()).count(), 3);
+        assert!(load().unwrap().iter().all(|l| l.is_finite() && *l >= 0.0));
     }
 
     #[test]

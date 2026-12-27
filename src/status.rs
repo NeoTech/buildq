@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use crate::brake::{celsius, Level, Limits, Pressure, Thermometer};
 use crate::config::Config;
-use crate::run::gib;
+use crate::run::{gib, overload};
 use crate::snapshot::{self, Build};
 use crate::sys;
 
@@ -57,6 +57,15 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
             format!("disk {}, brake {on} ({})", celsius(t), heat_marks(limits))
         }
     };
+    let load = match (now.load, cfg.max_load) {
+        (None, _) => "not measured on this system".into(),
+        (Some([l, ..]), None) => format!("{l:.1}, no limit"),
+        (Some([l, ..]), Some(limit)) => {
+            let over =
+                if overload(now.load, cfg.max_load).is_some() { "TOO HIGH, no second build starts; " } else { "" };
+            format!("{l:.1}, {over}a new build waits above {limit}")
+        }
+    };
     let mut notes = String::new();
     if cfg.paused {
         notes += "PAUSED   no new build starts\n";
@@ -78,6 +87,7 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
     format!(
         "{notes}threads  {} of {} in use, at most {} for one build while others run or wait\n\
          memory   {free} available, a new build needs {}\npressure {pressure}\nheat     {heat}\n\
+         load     {load}\n\
          running  {runs} of at most {}\n{run_lines}waiting  {waits}\n{wait_lines}",
         now.threads,
         cfg.threads,

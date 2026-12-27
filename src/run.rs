@@ -158,6 +158,7 @@ fn wait_for_turn(
                 let order = blocked_by_order(pool.record(), &others, &sys::is_stopped);
                 // One build always runs, or nothing would ever go on.
                 let hot = pool.too_hot().filter(|_| !running.is_empty());
+                let busy = overload(load(cfg), cfg.max_load).filter(|_| !running.is_empty());
                 match order {
                     _ if cfg.paused => (7, PAUSED.into()),
                     Some(Blocked::Key(s)) => {
@@ -170,6 +171,10 @@ fn wait_for_turn(
                     None if hot.is_some() => {
                         let (why, until) = hot.unwrap_or_default();
                         (8, format!("{why}: a new build waits until it is {until}"))
+                    }
+                    None if busy.is_some() => {
+                        let (now, limit) = busy.unwrap_or_default();
+                        (9, format!("load {now:.1}: a new build waits until it is not above {limit}"))
                     }
                     None => match available_memory(cfg) {
                         Some(free) if free < need => {
@@ -280,6 +285,19 @@ pub fn available_memory(cfg: &Config) -> Option<u64> {
         None => sys::available_memory(),
         Some(file) => sys::memory_line(&std::fs::read_to_string(file).ok()?, "MemAvailable:"),
     }
+}
+
+pub fn load(cfg: &Config) -> Option<[f64; 3]> {
+    match &cfg.loadavg {
+        None => sys::load(),
+        Some(file) => sys::load_line(&std::fs::read_to_string(file).ok()?),
+    }
+}
+
+/// The load of the last minute and its limit, if it is above the limit.
+pub fn overload(load: Option<[f64; 3]>, limit: Option<f64>) -> Option<(f64, f64)> {
+    let ([now, ..], limit) = (load?, limit?);
+    (now > limit).then_some((now, limit))
 }
 
 pub fn gib(bytes: u64) -> String {

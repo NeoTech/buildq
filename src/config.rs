@@ -28,6 +28,9 @@ pub struct Config {
     pub max_runs: usize,
     /// A new build starts only when this many bytes are available.
     pub min_free: u64,
+    /// A second build starts only when the load average of the last minute is not
+    /// above this. None: no limit.
+    pub max_load: Option<f64>,
     /// Put each build in its own systemd scope.
     pub scope: bool,
     pub cpu_weight: u32,
@@ -46,6 +49,8 @@ pub struct Config {
     pub top_filter: String,
     /// A file with memory numbers, for tests. None: ask the system.
     pub meminfo: Option<PathBuf>,
+    /// A file like /proc/loadavg, for tests. None: ask the system.
+    pub loadavg: Option<PathBuf>,
     /// The config file, if there is a place for one.
     pub file: Option<PathBuf>,
     /// `max_threads_per_run` and `max_runs` as written, before they are fitted.
@@ -71,6 +76,7 @@ const KEYS: &[(&str, &str)] = &[
     ("sensor_dir", "BUILDQ_SENSOR_DIR"),
     ("max_runs", "BUILDQ_MAX_RUNS"),
     ("min_free_memory", "BUILDQ_MIN_FREE_MEMORY"),
+    ("max_load", "BUILDQ_MAX_LOAD"),
     ("scope", "BUILDQ_SCOPE"),
     ("cpu_weight", "BUILDQ_CPU_WEIGHT"),
     ("memory_high", "BUILDQ_MEMORY_HIGH"),
@@ -82,6 +88,7 @@ const KEYS: &[(&str, &str)] = &[
     ("top_command", "BUILDQ_TOP_COMMAND"),
     ("top_filter", "BUILDQ_TOP_FILTER"),
     ("meminfo", "BUILDQ_MEMINFO"),
+    ("loadavg", "BUILDQ_LOADAVG"),
 ];
 
 /// What the machine looks like; separate so that tests can choose it.
@@ -141,6 +148,9 @@ pub fn split_line(line: &str) -> Option<Result<(&str, &str), String>> {
 
 /// What `disk_temp_high` and `disk_temp_low` may be, in degrees Celsius.
 pub const TEMPERATURES: std::ops::RangeInclusive<f64> = 20.0..=110.0;
+
+/// What `max_load` may be.
+pub const LOADS: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
 
 /// High and low, for the pressure of the disk and of the memory, and for the
 /// temperature; None is `off`.
@@ -215,6 +225,8 @@ impl Config {
             sensor_dir: None,
             max_runs: 0,
             min_free: machine.memory / 10,
+            // Up to here the work still goes on well; far above it, everything is slow.
+            max_load: Some(machine.processors.max(1) as f64 * 2.0),
             scope: true,
             cpu_weight: 50,
             memory_high: Some(machine.memory / 10 * 6),
@@ -226,6 +238,7 @@ impl Config {
             top_command: None,
             top_filter: String::new(),
             meminfo: None,
+            loadavg: None,
             file,
             written: [None; 2],
             notes: Vec::new(),
@@ -327,6 +340,7 @@ impl Config {
             "sensor_dir" => self.sensor_dir = Some(PathBuf::from(v)),
             "max_runs" => self.max_runs = number(v, 1, MAX_THREADS)?,
             "min_free_memory" => self.min_free = size(v, m.memory)?.unwrap_or(0),
+            "max_load" => self.max_load = load(v)?,
             "scope" => self.scope = switch(v)?,
             "cpu_weight" => self.cpu_weight = number(v, 1, 10000)? as u32,
             "memory_high" => self.memory_high = size(v, m.memory)?,
@@ -338,6 +352,7 @@ impl Config {
             "top_command" => self.top_command = (v != "off").then(|| v.into()),
             "top_filter" => self.top_filter = v.into(),
             "meminfo" => self.meminfo = Some(PathBuf::from(v)),
+            "loadavg" => self.loadavg = Some(PathBuf::from(v)),
             _ => return Err(format!("unknown setting `{key}`")),
         }
         Ok(())
@@ -370,6 +385,16 @@ fn degrees(v: &str) -> Result<Option<f64>, String> {
         _ => {
             Err(format!("`{v}` is not a temperature from {} to {} C, or off", TEMPERATURES.start(), TEMPERATURES.end()))
         }
+    }
+}
+
+fn load(v: &str) -> Result<Option<f64>, String> {
+    if v == "off" {
+        return Ok(None);
+    }
+    match v.parse::<f64>() {
+        Ok(l) if LOADS.contains(&l) => Ok(Some(l)),
+        _ => Err(format!("`{v}` is not a load average from {} to {}, or off", LOADS.start(), LOADS.end())),
     }
 }
 
@@ -421,6 +446,17 @@ mod tests {
     fn defaults_follow_the_machine() {
         let c = cfg("", &[]).unwrap();
         assert_eq!((c.threads, c.max_runs, c.min_free), (16, 4, 10 << 30));
+    }
+
+    #[test]
+    fn the_limit_for_the_load() {
+        assert_eq!(cfg("", &[]).unwrap().max_load, Some(32.0));
+        assert_eq!(cfg("max_load = 20", &[("BUILDQ_MAX_LOAD", "7.5")]).unwrap().max_load, Some(7.5));
+        assert_eq!(cfg("max_load = off", &[]).unwrap().max_load, None);
+        for bad in ["0", "0.9", "-3", "nan", "inf", "100001", "high"] {
+            let e = cfg(&format!("max_load = {bad}"), &[]).unwrap_err();
+            assert!(e.contains("max_load") && e.contains("load average"), "{e}");
+        }
     }
 
     #[test]

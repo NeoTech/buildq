@@ -82,6 +82,12 @@ pub fn memory_line(text: &str, name: &str) -> Option<u64> {
     rest.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
 }
 
+/// The averages of 1, 5 and 15 minutes in a text like /proc/loadavg.
+pub fn load_line(text: &str) -> Option<[f64; 3]> {
+    let mut words = text.split_whitespace().map(|w| w.parse::<f64>().ok().filter(|l| l.is_finite() && *l >= 0.0));
+    Some([words.next()??, words.next()??, words.next()??])
+}
+
 /// Exit codes for a command that did not start, the same as those of `env`.
 fn code_for(e: &std::io::Error) -> i32 {
     if e.kind() == std::io::ErrorKind::NotFound {

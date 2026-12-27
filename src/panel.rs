@@ -3,7 +3,7 @@
 
 use ratatui::crossterm::event::KeyCode;
 
-use crate::config::{environment, fixed_by, Config, Machine, TEMPERATURES};
+use crate::config::{environment, fixed_by, Config, Machine, LOADS, TEMPERATURES};
 use crate::settings::{value, Book, Failed, SETTINGS};
 
 #[derive(Clone)]
@@ -123,6 +123,7 @@ impl Panel {
             let (least, most) = match e.name {
                 "threads" => (1.0, self.processors as f64),
                 "max_threads_per_run" | "max_runs" => (1.0, threads),
+                "max_load" => (*LOADS.start(), self.processors as f64 * 4.0),
                 "disk_temp_high" => {
                     (partner("_high", "_low").unwrap_or(*TEMPERATURES.start()) + 1.0, *TEMPERATURES.end())
                 }
@@ -260,10 +261,17 @@ mod tests {
         keys(&mut p, &path, &[Down]);
         keys(&mut p, &path, &[Left; 60]);
         assert_eq!(new(&p, 7), "20");
-        keys(&mut p, &path, &[Down, Down, Down, Down, Right]);
+        keys(&mut p, &path, &[Down, Down, Right]);
         assert_eq!((p.at, new(&p, 9)), (9, "2G".into()));
         keys(&mut p, &path, &[Left, Left]);
         assert_eq!(new(&p, 9), "off");
+        // max_load from 32, on 16 processors
+        keys(&mut p, &path, &[Down, Right]);
+        assert_eq!((p.at, new(&p, 10)), (10, "33".into()));
+        keys(&mut p, &path, &[Right; 60]);
+        assert_eq!(new(&p, 10), "64");
+        keys(&mut p, &path, &[Left; 80]);
+        assert_eq!(new(&p, 10), "1");
         assert_eq!(keys(&mut p, &path, &[Esc]), After::Close);
         assert!(std::fs::read_to_string(&path).unwrap().contains("threads = 2\n"), "Esc writes nothing");
     }
