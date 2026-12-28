@@ -52,7 +52,7 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
 
-use super::{code_for, Bounds, Exit, Process, Started};
+use super::{code_for, Bounds, Exit, Freezer, Process, Started};
 use crate::brake::{Level, Pressure};
 use crate::say;
 
@@ -1016,6 +1016,16 @@ impl Guard {
         let console = ASKED_EVENT.get().map_or(std::ptr::null_mut(), |e| e.0);
         let command = self.command.as_ref().map_or(std::ptr::null_mut(), |(_, c)| c.as_raw_handle());
         wait_for(&[console, command, a.0, b.0], ms);
+    }
+
+    /// Windows cannot let a whole build stand still.
+    pub fn freezer(&self) -> Option<Freezer> {
+        None
+    }
+
+    /// Did somebody ask the build to end?
+    pub fn told_to_stop(&self) -> bool {
+        self.told_to_stop
     }
 
     /// While no command runs: how to end, if we should give up.

@@ -204,6 +204,19 @@ rule "or no other build runs" makes the limit safe: a load that buildq did not
 cause, and that may never end, slows the queue down to one build at a time and
 cannot stop it.
 
+**Above the limit.** `max_runs` can become smaller while builds run. Each running build
+counts the running builds that started before it. If these are `max_runs` or more, it
+stops its scope with `cgroup.freeze` and gives back all threads but the first. Its
+record still says "running", with a mark, so new builds wait and it goes on before
+them. This also holds for older versions, which do not know the mark. When it goes on,
+the steps that stood still need their threads again: buildq locks free ones, and for the
+rest it keeps the next bytes that the steps write back.
+
+A frozen build can hold a file lock, such as the one of cargo's target folder, that a
+build before it waits for. Both would wait for ever. So buildq looks in `/proc/locks`;
+if a program outside waits for a lock of the build, the build goes on, and is not
+stopped again. Without a scope nothing is frozen, because others would stand still too.
+
 ## 6. Two processes, so that nothing is left over
 
 `kill -9` cannot be caught, so somebody else must clean up. buildq is a *front*

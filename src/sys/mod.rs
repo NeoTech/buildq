@@ -109,6 +109,30 @@ pub fn processor_lines(text: &str) -> Option<ProcessorTimes> {
     (processors > 0).then_some(ProcessorTimes { processors, all, idle })
 }
 
+/// Lets a whole build stand still. Only Linux can, with a scope.
+#[cfg(not(target_os = "linux"))]
+pub struct Freezer(std::convert::Infallible);
+
+#[cfg(not(target_os = "linux"))]
+impl Freezer {
+    #[cfg(target_os = "macos")]
+    fn of(_pid: i32) -> Option<Freezer> {
+        None
+    }
+
+    pub fn freeze(&self, _on: bool) -> std::io::Result<()> {
+        match self.0 {}
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        match self.0 {}
+    }
+
+    pub fn holds_up_others(&self) -> bool {
+        match self.0 {}
+    }
+}
+
 /// Exit codes for a command that did not start, the same as those of `env`.
 fn code_for(e: &std::io::Error) -> i32 {
     if e.kind() == std::io::ErrorKind::NotFound {

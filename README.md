@@ -186,7 +186,7 @@ the others.
 | `memory_pressure_high`, `memory_pressure_low` | `BUILDQ_MEMORY_PRESSURE_HIGH`, `..._LOW` | `20%`, `5%` | the same for the memory | set, running builds |
 | `pressure_high`, `pressure_low` | `BUILDQ_PRESSURE_HIGH`, `..._LOW` | | one value for both; the exact names above win | set, running builds |
 | `disk_temp_high`, `disk_temp_low` | `BUILDQ_DISK_TEMP_HIGH`, `..._LOW` | `75`, `68` | the brake for a hot drive, in degrees Celsius from 20 to 110: on at the high value, off below the low one; high = `off` for no brake. Only on Linux | set, running and waiting builds |
-| `max_runs` | `BUILDQ_MAX_RUNS` | a quarter of `threads`, from 2 to 8 | most builds at once; never more than `threads` | set, builds that start later |
+| `max_runs` | `BUILDQ_MAX_RUNS` | a quarter of `threads`, from 2 to 8 | most builds at once; never more than `threads`. On Linux, with a scope, running builds above a smaller value stand still until it is their turn | set, running and waiting builds |
 | `min_free_memory` | `BUILDQ_MIN_FREE_MEMORY` | `10%` | a new build starts only with this much free memory | set, builds that start later |
 | `max_load` | `BUILDQ_MAX_LOAD` | twice the number of processors | while a build runs, a new one starts only when the load average of the last minute is not above this; `off` for no limit. Not on Windows | set, builds that start later |
 | `min_free_processors` | `BUILDQ_MIN_FREE_PROCESSORS` | half of `max_threads_per_run` | while a build runs, a new one starts only when this many processors have nothing to do; `off` for no limit. Only on Linux | set, builds that start later |

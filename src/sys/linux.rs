@@ -564,20 +564,79 @@ fn exec_helper(args: &[OsString]) -> Exit {
     Exit::with(code_for(&e))
 }
 
+/// Lets all processes in the scope of a build stand still (cgroup v2).
+pub struct Freezer(PathBuf);
+
+impl Freezer {
+    /// None without a scope of its own: then others would stand still too.
+    pub(super) fn of(pid: i32) -> Option<Freezer> {
+        let group = group_of(&pid.to_string())?;
+        let own = group.extension().is_some_and(|e| e == "scope") && Some(&group) != group_of("self").as_ref();
+        (own && group.join("cgroup.freeze").exists()).then_some(Freezer(group))
+    }
+
+    pub fn freeze(&self, on: bool) -> io::Result<()> {
+        std::fs::write(self.0.join("cgroup.freeze"), if on { "1" } else { "0" })
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        std::fs::read_to_string(self.0.join("cgroup.events")).is_ok_and(|t| t.lines().any(|l| l == "frozen 1"))
+    }
+
+    /// Does a program outside wait for a file that one of ours has locked? cargo
+    /// locks its folders. If that program is a build, it would wait for ever.
+    pub fn holds_up_others(&self) -> bool {
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        let ours: Vec<i32> = read(&self.0.join("cgroup.procs")).lines().filter_map(|l| l.parse().ok()).collect();
+        waits_for(&read(Path::new("/proc/locks")), &ours)
+    }
+}
+
+/// In /proc/locks the ones that wait (`->`) stand below the lock that they wait for:
+/// `1: FLOCK ADVISORY WRITE pid file from to`, `1: -> FLOCK ADVISORY WRITE pid ...`.
+fn waits_for(locks: &str, ours: &[i32]) -> bool {
+    let mut held = false;
+    locks.lines().any(|l| {
+        let mut words = l.split_whitespace().skip(1).peekable();
+        let waits = words.next_if_eq(&"->").is_some();
+        let mine = words.nth(3).and_then(|p| p.parse().ok()).is_some_and(|p: i32| ours.contains(&p));
+        if !waits {
+            held = mine;
+        }
+        waits && held && !mine
+    })
+}
+
+fn group_of(pid: &str) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = text.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    Some(Path::new("/sys/fs/cgroup").join(path))
+}
+
 /// systemd ignores limits that it may not set. Look if they are there.
 fn limits() -> u8 {
-    let group = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let Some(path) = group.lines().find_map(|l| l.strip_prefix("0::/")) else {
+    let Some(group) = group_of("self") else {
         return 0;
     };
-    let has = |f: &str| Path::new("/sys/fs/cgroup").join(path).join(f).exists();
+    let has = |f: &str| group.join(f).exists();
     let cpu = if has("cpu.weight") { HAS_CPU } else { 0 };
     cpu | if has("memory.max") { HAS_MEMORY } else { 0 }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::least_used;
+    use super::{least_used, waits_for};
+
+    #[test]
+    fn a_lock_that_another_program_waits_for() {
+        let locks = "1: FLOCK  ADVISORY  WRITE 10 fc:00:1 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 20 fc:00:1 0 EOF\n\
+                     2: POSIX  ADVISORY  READ 30 fc:00:2 0 EOF\n";
+        assert!(waits_for(locks, &[10]));
+        assert!(!waits_for(locks, &[20]));
+        assert!(!waits_for(locks, &[30]));
+        // Both are ours: that is no reason.
+        assert!(!waits_for(locks, &[10, 20]));
+    }
 
     #[test]
     fn builds_get_other_processors() {

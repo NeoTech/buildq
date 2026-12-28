@@ -92,6 +92,9 @@ pub struct Pool<'a> {
     /// Locked threads. The first one is for the step that every build may run
     /// without reading a byte.
     tokens: Vec<usize>,
+    /// Steps that run without a locked thread: the build gave its threads back
+    /// while it stood still, and not all were free when it went on.
+    owed: usize,
     jobs: JobServer,
     watch: Option<Watch>,
     spare_since: u64,
@@ -114,6 +117,7 @@ impl<'a> Pool<'a> {
             heat: Heat::new(cfg.disk_temp),
             record,
             tokens: Vec::new(),
+            owed: 0,
             jobs,
             watch,
             spare_since: 0,
@@ -125,6 +129,10 @@ impl<'a> Pool<'a> {
 
     pub fn record(&self) -> &Record {
         &self.record
+    }
+
+    pub fn others(&self) -> Vec<(usize, Record)> {
+        self.shared.others(Some(self.slot))
     }
 
     /// The value of `--jobserver-auth` for the build.
@@ -226,6 +234,50 @@ impl<'a> Pool<'a> {
         }
     }
 
+    /// The build stands still now: others get its threads, all but the first.
+    pub fn freeze(&mut self) {
+        let mut caught = self.jobs.caught();
+        while caught > 0 || self.jobs.take() {
+            caught = caught.saturating_sub(1);
+            self.drop_token();
+        }
+        while self.tokens.len() > 1 {
+            self.drop_token();
+            self.owed += 1;
+        }
+        (self.offered, self.rest_until) = (false, 0);
+        (self.record.held, self.record.hungry, self.record.frozen) = (1, false, true);
+        // The others measure the pressure now.
+        (self.record.braked, self.record.hot) = (false, false);
+        let _ = self.shared.write(self.slot, &self.record);
+    }
+
+    /// It goes on. `balance` gets the threads back.
+    pub fn thaw(&mut self) {
+        self.record.frozen = false;
+        let _ = self.shared.write(self.slot, &self.record);
+    }
+
+    /// Steps that went on after a freeze need their threads again. For those that
+    /// find none, the next bytes that come back are kept here.
+    fn settle(&mut self) -> usize {
+        while self.owed > 0 {
+            match self.shared.take_token(self.cfg.threads, &self.tokens) {
+                Some(t) => self.tokens.push(t),
+                None if self.jobs.take() => {}
+                None => break,
+            }
+            self.owed -= 1;
+        }
+        let caught = self.jobs.caught();
+        let paid = caught.min(self.owed);
+        self.owed -= paid;
+        if self.owed > 0 {
+            self.jobs.catch(self.owed);
+        }
+        caught - paid
+    }
+
     /// Bring our part of the pool in order. Returns when to do it again, in ms,
     /// if nothing happens before.
     pub fn balance(&mut self) -> u64 {
@@ -245,7 +297,7 @@ impl<'a> Pool<'a> {
         // The pool became smaller: move our locks below its new size. What finds
         // no place there is too much, and goes when its step has ended.
         while self.tokens.iter().any(|t| *t >= threads) && self.shared.move_token(threads, &mut self.tokens) {}
-        let mut caught = self.jobs.caught();
+        let mut caught = self.settle();
         // Each turn changes something or ends the loop; the limit is a safety net.
         for _ in 0..4 * threads.max(self.tokens.len()) + 4 {
             let others = self.shared.others(Some(self.slot));
@@ -292,7 +344,7 @@ impl<'a> Pool<'a> {
             }
             let mut hungry = unread == 0 && !view.resting && held < view.allowed;
             // Our one thread has no place in the smaller pool: others must make room.
-            hungry |= held == 1 && view.surplus == 1;
+            hungry |= held == 1 && view.surplus == 1 || self.owed > 0;
             match step {
                 Step::Shrink(n) => {
                     self.give_back(n);
@@ -310,7 +362,7 @@ impl<'a> Pool<'a> {
                         self.shared.drop_token(t);
                     }
                 }
-                Step::Catch(n) => self.jobs.catch(n),
+                Step::Catch(n) => self.jobs.catch(n + self.owed),
                 Step::Yield => {
                     self.give_back(1);
                     self.offered = false;

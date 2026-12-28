@@ -46,6 +46,8 @@ pub struct Record {
     pub threads: u16,
     /// The config file has a mistake; this build keeps its old values.
     pub faulty: bool,
+    /// Runs, but stands still: more builds run than `max_runs`.
+    pub frozen: bool,
     /// Place in the order of arrival.
     pub seq: u64,
     /// When the present phase began, in ms since boot.
@@ -63,8 +65,10 @@ impl Record {
             Phase::Running => 2,
         };
         let two = |a: bool, b: bool| u8::from(a) | u8::from(b) << 1;
+        // Versions before 0.3.0 do not look at the third bit.
+        let marks = two(self.first, self.faulty) | u8::from(self.frozen) << 2;
         // Version 0.1.0 knows only one brake, and takes any value but 0 for it.
-        let head = [phase, two(self.first, self.faulty), u8::from(self.hungry), two(self.braked, self.hot)];
+        let head = [phase, marks, u8::from(self.hungry), two(self.braked, self.hot)];
         let bytes = head
             .into_iter()
             .chain(self.held.to_le_bytes())
@@ -89,6 +93,7 @@ impl Record {
             },
             first: byte(1) & 1 != 0,
             faulty: byte(1) & 2 != 0,
+            frozen: byte(1) & 4 != 0,
             threads: long(6) as u16,
             hungry: byte(2) != 0,
             braked: byte(3) & 1 != 0,
@@ -317,6 +322,13 @@ pub fn blocked_by_order(me: &Record, others: &[(usize, Record)], stopped: &dyn F
     ahead.first().map(|(s, _)| Blocked::Behind(*s, ahead.len()))
 }
 
+/// Does this running build stand above the limit? The ones that started first go
+/// on. Each build decides for itself, and all come to the same answer.
+pub fn above_limit(me: &Record, others: &[(usize, Record)], max_runs: usize) -> bool {
+    let before = |r: &Record| r.phase == Phase::Running && (r.since, r.seq) < (me.since, me.seq);
+    others.iter().filter(|(_, r)| before(r)).count() >= max_runs
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Blocked {
     Key(usize),
@@ -343,6 +355,7 @@ mod tests {
             held: 513,
             threads: 700,
             faulty: true,
+            frozen: true,
             pid: 4_000_000,
             seq: u64::MAX - 1,
             since: 1 << 40,
@@ -407,6 +420,22 @@ mod tests {
         }
         assert_eq!(total(), 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_newest_builds_stand_above_a_smaller_limit() {
+        let run = |since, seq| Record { since, ..rec(Phase::Running, seq, false, 0) };
+        let all = [(0, run(10, 3)), (1, run(20, 1)), (2, run(20, 2)), (3, rec(Phase::Waiting, 0, true, 0))];
+        let above = |limit| {
+            let one = |i: usize| {
+                let others: Vec<_> = all.iter().copied().filter(|(s, _)| *s != i).collect();
+                above_limit(&all.get(i).unwrap().1, &others, limit)
+            };
+            [one(0), one(1), one(2)]
+        };
+        assert_eq!(above(3), [false; 3]);
+        assert_eq!(above(2), [false, false, true]);
+        assert_eq!(above(1), [false, true, true]);
     }
 
     #[test]

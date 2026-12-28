@@ -49,7 +49,9 @@ step() {
 (while claim; do step; done) &
 # Like cargo, it does not wait for a byte when no work is left.
 while [ ! -e "$DIR/$name.$((steps - 1))" ]; do
-    read -r -n1 -t "${4:-0.1}" -u3 || continue
+    # Look at the byte, not at the status: bash 5.2 can take a byte and still say "timeout".
+    read -r -n1 -t "${4:-0.1}" -u3
+    [ -n "$REPLY" ] || continue
     claim || { printf + >&3; break; }
     (step; printf + >&3) &
 done
@@ -1150,7 +1152,8 @@ fn the_pool_gets_smaller_and_larger_under_two_builds() {
 
 #[test]
 fn a_pool_smaller_than_the_number_of_builds_leaves_each_its_thread() {
-    let lab = Lab::new("resize-one");
+    // One thread also means one build at a time. With a scope the second one would stand still.
+    let lab = Lab::new("resize-one").set("BUILDQ_SCOPE", "off");
     let (a, b) = (endless(&lab, "a", "1"), endless(&lab, "b", "1"));
     lab.until_status("running  2");
     until("the pool is full", || lab.status().contains("threads  4 of 4"));
@@ -1244,6 +1247,61 @@ fn a_waiting_build_takes_the_new_limit_of_builds() {
     lab.until_status("waiting  1");
     assert!(lab.run(&["set", "max_runs", "2"]).status.success());
     ok(&mut b);
+}
+
+/// Only with a scope, and a machine without systemd has none.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_above_a_smaller_limit_stands_still_until_its_turn() {
+    let lab = Lab::new("above").set("BUILDQ_SCOPE", "on");
+    config(&lab, "threads = 4\nmax_runs = 2\n");
+    let mut a = lab.sh("until [ -e $DIR/go ]; do sleep 0.02; done");
+    lab.until_status("running  1");
+    let err = fs::File::create(lab.dir.join("err")).unwrap();
+    let count = "while [ ! -e $DIR/end ]; do echo x >>$DIR/count; sleep 0.02; done";
+    let mut b = Kill(lab.cmd(&["sh", "-c", count]).stderr(err).spawn().unwrap());
+    lab.until_status("running  2");
+    until("b works", || lab.has("count"));
+    let scope = fs::read_to_string(format!("/proc/{}/cgroup", child_of(child_of(b.0.id())))).unwrap();
+    if !scope.trim_end().ends_with(".scope") {
+        return;
+    }
+    assert!(lab.run(&["set", "max_runs", "1"]).status.success());
+    lab.until_status("frozen");
+    let lines = lab.read("count").len();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(lab.read("count").len(), lines, "it still works");
+    // A new build does not go before the one that stands still.
+    let mut c = lab.sh("true");
+    lab.until_status("waiting  1");
+    lab.touch("go");
+    ok(&mut a);
+    until("b goes on", || lab.read("count").len() > lines);
+    assert!(lab.read("err").contains("stands still until its turn"), "{}", lab.read("err"));
+    lab.touch("end");
+    ok(&mut b);
+    ok(&mut c);
+}
+
+/// A signal must reach a build that stands still.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_frozen_build_can_be_ended() {
+    let lab = Lab::new("above-end").set("BUILDQ_SCOPE", "on");
+    config(&lab, "threads = 4\nmax_runs = 2\n");
+    let _a = lab.sh("exec sleep 600");
+    lab.until_status("running  1");
+    let mut b = lab.sh("touch $DIR/works; exec sleep 600");
+    until("b works", || lab.has("works"));
+    let command = child_of(child_of(b.0.id())) as i32;
+    if !fs::read_to_string(format!("/proc/{command}/cgroup")).unwrap().trim_end().ends_with(".scope") {
+        return;
+    }
+    assert!(lab.run(&["set", "max_runs", "1"]).status.success());
+    lab.until_status("frozen");
+    signal(b.0.id(), libc::SIGTERM);
+    assert!(!end_of(&mut b.0).success());
+    until("it is gone", || !alive(command));
 }
 
 #[test]

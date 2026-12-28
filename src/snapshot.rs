@@ -21,6 +21,8 @@ pub struct Build {
     pub braked: bool,
     /// Braked because a drive is too hot.
     pub hot: bool,
+    /// Stands still: more builds run than `max_runs`.
+    pub frozen: bool,
     /// Size of the pool as the build knows it; 0 if it does not say.
     pub pool: usize,
     /// It keeps old values, because the config file has a mistake.
@@ -89,6 +91,7 @@ pub fn take(cfg: &Config, meters: &mut Meters) -> Snapshot {
             stopped: sys::is_stopped(r.pid),
             braked: r.braked,
             hot: r.hot,
+            frozen: r.frozen,
             pool: usize::from(r.threads),
             faulty: r.faulty,
             threads: usize::from(r.held) - spare,

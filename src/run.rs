@@ -12,8 +12,8 @@ use crate::config::Config;
 use crate::idle::{too_few, Idle, Meter};
 use crate::pool::Pool;
 use crate::settings::Live;
-use crate::state::{blocked_by_order, key_hash, Blocked, Phase, Shared, SLOTS};
-use crate::sys::{self, Bounds, Exit, Guard, Started, Wake};
+use crate::state::{above_limit, blocked_by_order, key_hash, Blocked, Phase, Shared, SLOTS};
+use crate::sys::{self, Bounds, Exit, Freezer, Guard, Started, Wake};
 use crate::{log, say};
 
 /// Names the build that a process belongs to: `<record>:<sequence number>`.
@@ -249,6 +249,7 @@ fn run_command(live: &mut Live, job: &Job, pool: &mut Pool, slot: usize, guard: 
         return Ok(cannot_run(job, &e));
     }
 
+    let mut pause = guard.freezer().map(Pause::new);
     let mut wait = 0;
     let (mut told_brake, mut told_heat) = (false, false);
     loop {
@@ -260,6 +261,13 @@ fn run_command(live: &mut Live, job: &Job, pool: &mut Pool, slot: usize, guard: 
         if live.look() {
             pool.configure(&live.cfg, live.error.is_some());
         }
+        if let Some(p) = &mut pause {
+            let above = above_limit(pool.record(), &pool.others(), live.cfg.max_runs);
+            if p.look(above && !guard.told_to_stop(), pool, live.cfg.max_runs) {
+                wait = pool.tick().min(500);
+                continue;
+            }
+        }
         wait = pool.balance();
         if pool.record().braked && !told_brake {
             told_brake = true;
@@ -268,6 +276,64 @@ fn run_command(live: &mut Live, job: &Job, pool: &mut Pool, slot: usize, guard: 
         if let Some((why, until)) = pool.too_hot().filter(|_| !told_heat) {
             told_heat = true;
             say(&format!("{why}: no new threads for this build until it is {until}"));
+        }
+    }
+}
+
+/// A build above `max_runs` stands still until it is its turn again.
+struct Pause {
+    freezer: Freezer,
+    since: Option<Instant>,
+    /// Somebody waits for a file that this build has locked, so it must go on.
+    needed: bool,
+}
+
+impl Pause {
+    fn new(freezer: Freezer) -> Pause {
+        Pause { freezer, since: None, needed: false }
+    }
+
+    /// True while the build stands still.
+    fn look(&mut self, above: bool, pool: &mut Pool, limit: usize) -> bool {
+        if self.since.is_some() && above && self.freezer.holds_up_others() {
+            say("another program waits for a lock of this build, so it goes on above the limit");
+            self.needed = true;
+        }
+        let freeze = above && !self.needed;
+        match (freeze, self.since) {
+            (true, None) => {
+                if self.freezer.freeze(true).is_err() {
+                    // Not possible here: it runs on, as before.
+                    self.needed = true;
+                    return false;
+                }
+                self.since = Some(Instant::now());
+                say(&format!("more builds run than max_runs ({limit}): this one stands still until its turn"));
+            }
+            (false, Some(since)) => {
+                if self.freezer.freeze(false).is_err() {
+                    return true;
+                }
+                self.since = None;
+                pool.thaw();
+                say(&format!("the build goes on after {:.0} s", since.elapsed().as_secs_f64()));
+            }
+            _ => {}
+        }
+        // It takes a moment until all processes stand. Before that they may still
+        // use their threads.
+        if self.since.is_some() && !pool.record().frozen && self.freezer.is_frozen() {
+            pool.freeze();
+        }
+        self.since.is_some()
+    }
+}
+
+impl Drop for Pause {
+    /// What stays after the build, such as a server, must not stand still.
+    fn drop(&mut self) {
+        if self.since.is_some() {
+            let _ = self.freezer.freeze(false);
         }
     }
 }
