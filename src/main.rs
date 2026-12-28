@@ -17,6 +17,8 @@ mod status;
 mod sys;
 #[cfg(feature = "tui")]
 mod top;
+#[cfg(feature = "self-update")]
+mod update;
 
 use std::io::Write;
 
@@ -51,16 +53,18 @@ Run builds so that they share the processor and the memory.
   buildq --status
   buildq top [--once]
   buildq set [NAME VALUE]
+  buildq self-update [--check]
 
   --first       go before the other waiting builds
   --key NAME    never run two builds with the same NAME at the same time
   --status      show the running and the waiting builds
   top           watch all builds live; --once prints one picture and ends
   set           show the settings, or change one in the config file
+  self-update   install the newest release; --check only looks for one
   --version     show the version
 
 Example: buildq cargo test
-To run a program with the name `top` or `set`: buildq -- top
+To run a program with the name of one of these: buildq -- top
 ";
 
     #[derive(Debug, PartialEq)]
@@ -69,6 +73,7 @@ To run a program with the name `top` or `set`: buildq -- top
         Status,
         Top { once: bool },
         Set(Option<(String, String)>),
+        Update { check: bool },
         Run { first: bool, key: Option<String>, command: Vec<OsString> },
     }
 
@@ -79,6 +84,15 @@ To run a program with the name `top` or `set`: buildq -- top
         let ask = parse(args)?;
         if let Ask::Print(text) = ask {
             return Ok(print(&text));
+        }
+        if let Ask::Update { check } = ask {
+            #[cfg(feature = "self-update")]
+            return crate::update::update(check).map(|t| print(&t));
+            #[cfg(not(feature = "self-update"))]
+            {
+                let _ = check;
+                return Err("this buildq was built without the feature `self-update`".into());
+            }
         }
         let machine = Machine::here();
         if let Ask::Run { first, key, command } = ask {
@@ -124,6 +138,13 @@ To run a program with the name `top` or `set`: buildq -- top
                 Some([]) => Ok(Ask::Set(None)),
                 Some([name, value]) => Ok(Ask::Set(Some((name.to_string(), value.to_string())))),
                 _ => Err("use `buildq set NAME VALUE`, or `buildq set` for a list".into()),
+            };
+        }
+        if args.first().is_some_and(|a| a == "self-update") {
+            return match args.get(1) {
+                None => Ok(Ask::Update { check: false }),
+                Some(a) if a == "--check" && args.len() == 2 => Ok(Ask::Update { check: true }),
+                Some(a) => Err(format!("self-update: unknown option {}", a.to_string_lossy())),
             };
         }
         let mut args = args.into_iter().peekable();
@@ -177,6 +198,8 @@ To run a program with the name `top` or `set`: buildq -- top
             assert_eq!(p("top --once"), Ok(Ask::Top { once: true }));
             assert_eq!(p("set"), Ok(Ask::Set(None)));
             assert_eq!(p("set threads 4"), Ok(Ask::Set(Some(("threads".into(), "4".into())))));
+            assert_eq!(p("self-update"), Ok(Ask::Update { check: false }));
+            assert_eq!(p("self-update --check"), Ok(Ask::Update { check: true }));
             assert_eq!(p("-- top -b"), job(false, None, "top -b"));
         }
 
@@ -191,6 +214,7 @@ To run a program with the name `top` or `set`: buildq -- top
                 "-x",
                 "--",
                 "top --twice",
+                "self-update --chek",
                 "set threads",
                 "set a b c",
             ] {
