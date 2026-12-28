@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- A smaller `max_runs` counts at once, also for builds that run already (Linux, with
+  a scope): the newest ones stand still, give their threads back, and go on when it is
+  their turn. `buildq --status` and `buildq top` show them as `frozen`. They keep their
+  memory. A build goes on above the limit when another program waits for a file that it
+  has locked.
+- `buildq self-update` says on a Mac with an Intel processor that there is no program
+  to download. Build it there with cargo.
+
 ## 0.2.1
 
 - `processors_per_run`: a new build gets the processors that the fewest running builds

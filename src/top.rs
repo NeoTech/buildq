@@ -456,6 +456,8 @@ impl View {
                     s.map_or((String::new(), String::new()), |s| (count(s.compiling), count(s.linking)));
                 let state = if b.stopped {
                     "stopped"
+                } else if b.frozen {
+                    "frozen"
                 } else if b.braked || b.hot {
                     "braked"
                 } else {

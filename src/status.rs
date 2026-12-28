@@ -35,6 +35,9 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
             if b.stopped {
                 out += "  stopped";
             }
+            if b.frozen {
+                out += "  frozen";
+            }
             let _ = writeln!(out, "  {}", b.command);
         }
         (these.len(), out)

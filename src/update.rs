@@ -23,7 +23,8 @@ fn file_name() -> Option<String> {
         "aarch64" => "arm64",
         other => other,
     };
-    let known = matches!((system, processor), ("linux" | "macos", "x86_64" | "arm64") | ("windows", "x86_64"));
+    let known =
+        matches!((system, processor), ("linux", "x86_64" | "arm64") | ("macos", "arm64") | ("windows", "x86_64"));
     known.then(|| format!("buildq-{system}-{processor}{}", std::env::consts::EXE_SUFFIX))
 }
 

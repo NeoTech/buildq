@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::os::{self, Family, Fork, Signals};
-use super::{code_for, Bounds, Exit, How, Started};
+use super::{code_for, Bounds, Exit, Freezer, How, Started};
 use crate::run::FAILED;
 use crate::say;
 
@@ -715,6 +715,16 @@ impl Guard {
                 _ => self.front_gone = true,
             }
         }
+    }
+
+    /// To let the command stand still, if the system can do that.
+    pub fn freezer(&self) -> Option<Freezer> {
+        Freezer::of(self.command)
+    }
+
+    /// Did somebody ask the build to end?
+    pub fn told_to_stop(&self) -> bool {
+        self.told_to_stop
     }
 
     /// While no command runs: how to end, if we should give up.
