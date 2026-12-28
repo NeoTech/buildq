@@ -205,6 +205,13 @@ fn wait_for_turn(
                         // Unreadable numbers do not stop the work.
                         _ => {
                             if pool.start().map_err(|e| format!("state: {e}"))? {
+                                // Under the mutex: two that start together must see each other.
+                                if let Some(n) = cfg.processors_per_run {
+                                    let pids: Vec<_> = running.iter().map(|(_, r)| r.pid).collect();
+                                    if let Err(e) = sys::use_processors(n, &pids) {
+                                        say(&format!("this build sees all processors: {e}"));
+                                    }
+                                }
                                 return Ok(None);
                             }
                             only_thread = true;
@@ -237,11 +244,6 @@ fn run_command(live: &mut Live, job: &Job, pool: &mut Pool, slot: usize, guard: 
         memory_max: cfg.memory_max,
         swap_max: cfg.swap_max,
     });
-    if let Some(n) = cfg.processors_per_run {
-        if let Err(e) = sys::use_processors(n, slot) {
-            say(&format!("this build sees all processors: {e}"));
-        }
-    }
     pool.balance();
     if let Started::Failed(e) = guard.start(bounds, &job.command, &env)? {
         return Ok(cannot_run(job, &e));

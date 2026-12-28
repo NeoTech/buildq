@@ -48,7 +48,7 @@ pub fn no_effect(setting: &str) -> Option<&'static str> {
 }
 
 /// See `no_effect`.
-pub fn use_processors(_n: usize, _place: usize) -> io::Result<()> {
+pub fn use_processors(_n: usize, _others: &[i32]) -> io::Result<()> {
     Ok(())
 }
 

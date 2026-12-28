@@ -289,7 +289,8 @@ whole machine:
 
 Many test programs start one thread for each processor that they see. Six of them
 on 24 processors are 144 threads. With `processors_per_run = 12` a build and all
-its programs see 12 processors, and builds beside each other get different ones.
+its programs see 12 processors. A new build gets those that the fewest running
+builds use, so builds share processors only when there are not enough for all.
 A build that is alone cannot use more either, so do not set it too low. A server
 that a build starts (sccache) keeps the limit of that build: start it before.
 
