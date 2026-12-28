@@ -4,7 +4,7 @@ Bug reports and changes are welcome. For a larger change, open an issue first.
 
 ## Test
 
-You need Linux, macOS or Windows (there with the `sh` of Git in the PATH). These four commands must pass; the CI runs the same ones:
+You need Linux, macOS or Windows (there with the `sh` of Git in the PATH). These four commands must pass:
 
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
@@ -18,8 +18,9 @@ You need Linux, macOS or Windows (there with the `sh` of Git in the PATH). These
   `cargo test -- --test-threads=2`.
 - With only Linux at hand, `rustup target add aarch64-apple-darwin` and
   `cargo clippy --all-targets --target aarch64-apple-darwin` find most mistakes in
-  the part for macOS. For Windows the target is `x86_64-pc-windows-gnu`. The CI runs
-  the tests on all of them.
+  the part for macOS. For Windows the target is `x86_64-pc-windows-gnu`. The CI of a
+  pull request runs only on Linux. The release runs the tests on each system; to do that
+  earlier, start the workflow "release" by hand on your branch. It publishes nothing then.
 - `examples/stand_in.rs` is a part of the tests: a stand-in build for macOS, where
   bash is too old for the script that Linux uses, and for Windows.
 - One test is about the memory limit. Without a systemd user session it cannot

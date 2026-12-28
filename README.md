@@ -53,7 +53,7 @@ Take the program for your system from the
     curl -fLo ~/.local/bin/buildq https://github.com/NeoTech/buildq/releases/latest/download/buildq-linux-x86_64
     chmod +x ~/.local/bin/buildq
 
-The other files are `buildq-linux-arm64`, `buildq-macos-arm64`, `buildq-macos-x86_64`
+The other files are `buildq-linux-arm64`, `buildq-macos-arm64` (Apple Silicon)
 and `buildq-windows-x86_64.exe`. `SHA256SUMS` has their checksums.
 
 Later, `buildq self-update` installs the newest release in the same place, and
@@ -61,7 +61,7 @@ Later, `buildq self-update` installs the newest release in the same place, and
 checksum and starts the new program once before it replaces the old one. Builds that
 run or wait go on with the old program.
 
-Or build it, with Rust 1.88 or later. The command is the same on all systems:
+Or build it, with Rust 1.88 or later (on a Mac with Intel this is the only way):
 
     cargo install --locked --git https://github.com/NeoTech/buildq
 
@@ -326,7 +326,7 @@ Everything above works the same, with these differences:
   `buildq --status`, `buildq top` and `buildq set` say what is not measured.
 - So on macOS nothing holds back many large links on a slow disk. Set `threads` or
   `max_threads_per_run` lower if you see that.
-- The automatic tests run on macOS 26 (Apple Silicon) and macOS 15 (Intel). Other
+- Before each release the tests run on macOS 15 (Apple Silicon). Other
   versions are not tested.
 
 ## On Windows
@@ -356,7 +356,7 @@ Everything above works the same, with these differences:
 
 - `top_command` runs with `cmd`, not with `sh`.
 - WSL is Linux: buildq there and buildq in Windows do not know each other.
-- The automatic tests run on Windows Server 2025 (version 10.0.26100, x86-64).
+- Before each release the tests run on Windows Server 2025 (version 10.0.26100, x86-64).
   Windows 10 and 11, and ARM, are not tested. The tests do not cover the live view
   on Windows, only `buildq top --once`.
 
