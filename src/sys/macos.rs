@@ -39,12 +39,18 @@ pub fn no_effect(setting: &str) -> Option<&'static str> {
             Some("macOS measures memory pressure in levels, so only `off` counts")
         }
         "min_free_processors" => Some("buildq cannot count the free processors on macOS yet"),
+        "box_image" | "box_dir" | "box_program" | "box_args" => Some("a box works only on Linux"),
         "processors_per_run" => Some("macOS cannot keep a program on some of the processors"),
         "scope" | "cpu_weight" | "memory_high" | "memory_max" | "swap_max" => {
             Some("macOS has no limits for a group of processes")
         }
         _ => None,
     }
+}
+
+/// See `no_effect`.
+pub fn box_limits() -> Option<Vec<String>> {
+    None
 }
 
 /// See `no_effect`.

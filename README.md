@@ -126,6 +126,49 @@ That is the case for which buildq was made.
   goes on.
 - All agents must run as the same user and see the same files. For agents in
   containers, see "Limits".
+- Code that you do not trust, such as a pull request of a stranger, belongs in a
+  box: see the next section.
+
+## Code that you do not trust
+
+A build runs code: build scripts, macros and tests can do all that you can. With
+`--box`, the command runs in a container. Only on Linux, with Docker:
+
+```sh
+buildq --box HEAD cargo test
+buildq --box 1a2b3c4 cargo clippy
+```
+
+- **It gets** the files of that one commit in `/box/src`, a folder for the build
+  output that stays for the next time (`/box/target`), a home folder of its own, and
+  threads of the pool. Changes that you did not commit are not there. The history
+  is not there either.
+- **It does not get** a network, your home folder, your logins or your variables. It
+  runs with your user number and has no other rights in the container.
+- It waits in the queue like any other build, and `cpu_weight`, `memory_max`,
+  `swap_max` and `processors_per_run` count for the container too. When the build
+  ends or is stopped, the container is removed.
+- Each working copy has its own box, or each `--key NAME` if you give one. `--clean`
+  begins with an empty one. All are in `~/.cache/buildq/box`; you can delete them
+  when no build uses them.
+
+First choose an image that you have already; buildq does not load one. There is no
+network, so the packages must come from your disk. In the config file, for a
+toolchain of rustup:
+
+```
+box_image = buildpack-deps:trixie
+box_args = --volume=/home/me/.rustup/toolchains/stable-x86_64-unknown-linux-gnu:/tc:ro --volume=/home/me/.cargo/registry:/cargo/registry:ro --env=CARGO_HOME=/cargo --env=PATH=/tc/bin:/usr/bin:/bin
+```
+
+The image needs a linker (this one has `gcc`), and `cargo fetch` in your own copy gets the
+packages. `box_args` takes all options of `docker run`. **Each folder that you add is
+open to the code in the box:** add nothing secret, and end it with `:ro`. A compile
+cache that the box can write to must not be the one of your own builds.
+
+A container uses the kernel of your machine. It stops code that takes what it can
+reach. It is no wall against somebody who knows a new hole in the kernel; use a
+virtual machine for that.
 
 ## The live view
 
@@ -201,6 +244,10 @@ the others.
 | `log` | `BUILDQ_LOG` | `~/.local/state/buildq/runs.log` | the run log, or `off` | a new buildq |
 | `top_command` | `BUILDQ_TOP_COMMAND` | `off` | a shell command whose output `buildq top` shows | a new view |
 | `top_filter` | `BUILDQ_TOP_FILTER` | empty | show only its lines that begin with this | a new view |
+| `box_image` | `BUILDQ_BOX_IMAGE` | `off` | the image for `--box` | a new buildq |
+| `box_args` | `BUILDQ_BOX_ARGS` | empty | more options for `docker run`, split at spaces | a new buildq |
+| `box_dir` | `BUILDQ_BOX_DIR` | `~/.cache/buildq/box` | the files of the boxes; no `:` in the name | a new buildq |
+| `box_program` | `BUILDQ_BOX_PROGRAM` | `docker` | the program for containers | a new buildq |
 | `dir` | `BUILDQ_DIR` | `/run/user/<your id>/buildq` | the shared state; no spaces in the name | a new buildq |
 
 Sizes are written as `8G`, `512M`, `20%` (of the memory of the machine) or
@@ -394,19 +441,22 @@ the memory limit of a build do not count for compilers that sccache runs.
 - One pool for each user, not for the whole machine.
 - The weight and the memory limit need systemd with a user session. Without it,
   buildq prints one line and runs the build without them.
-- **Containers.** A command in a container cannot see the pool, because the pool
-  is a file of the machine. Normally the container does not get the variable
-  `CARGO_MAKEFLAGS` either, and cargo uses its normal number of jobs. If you
-  pass the variable but not the file, cargo prints a warning and does the same.
-  So give such builds a fixed limit (`cargo build -j 4`). The container is also
-  not in the scope of the build; use the limits of your container program.
+- **Your own containers.** With `--box`, buildq does this for you. If you start one
+  yourself, a command in it cannot see the pool, because the pool is a file of the
+  machine. Normally the container does not get the variable `CARGO_MAKEFLAGS`
+  either, and cargo uses its normal number of jobs. If you pass the variable but not
+  the file, cargo prints a warning and does the same. So give such builds a fixed
+  limit (`cargo build -j 4`). The container is also not in the scope of the build;
+  use the limits of your container program.
+- The container of a `--box` is not in the scope either, so `memory_high` does not
+  count for it.
 - The memory check is made only at the start of a build. It cannot know how much
   memory the build will need later.
 - A build that you stop with Ctrl-Z keeps its threads until you continue it.
 - Programs that start their own session, such as servers, are not stopped
   when you interrupt a build.
 
-**Not tested:** real containers, ninja, make older than 4.4, a kernel without
+**Not tested:** Podman, rootless Docker, ninja, make older than 4.4, a kernel without
 inotify, systemd that may not set the limits, the brake with a real overloaded
 disk (the tests give it invented numbers; a real memory load was tried), and
 the death of both buildq processes in the same moment. On macOS also: sccache, a

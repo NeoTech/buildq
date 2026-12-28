@@ -43,6 +43,17 @@ fn processors_of(pid: i32) -> io::Result<Vec<usize>> {
     Ok((0..SET * 8).filter(|c| unsafe { libc::CPU_ISSET(*c, &set) }).collect())
 }
 
+/// What a container must be told so that it gets no more than this thread: the
+/// user, who then owns the new files, and the processors.
+pub fn box_limits() -> Option<Vec<String>> {
+    let mut limits = vec![unsafe { format!("--user={}:{}", libc::geteuid(), libc::getegid()) }];
+    if let Ok(all) = processors_of(0) {
+        let all: Vec<String> = all.iter().map(usize::to_string).collect();
+        limits.push(format!("--cpuset-cpus={}", all.join(",")));
+    }
+    Some(limits)
+}
+
 const SET: usize = std::mem::size_of::<libc::cpu_set_t>();
 
 /// From now on this thread and what it starts see only `n` processors. `others`

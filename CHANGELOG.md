@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- `buildq --box COMMIT` runs the command in a container (Linux, Docker), for code that
+  you do not trust: only the files of that commit, no network, no logins. It waits in
+  the queue as any other build, and the container ends with it. New settings:
+  `box_image`, `box_args`, `box_dir`, `box_program`. `--clean` begins with an empty box.
+
 ## 0.3.0
 
 - A smaller `max_runs` counts at once, also for builds that run already (Linux, with

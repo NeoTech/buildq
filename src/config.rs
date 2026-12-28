@@ -48,6 +48,14 @@ pub struct Config {
     pub dir: PathBuf,
     /// None: no log.
     pub log: Option<PathBuf>,
+    /// The image for `--box`. None: no box.
+    pub box_image: Option<String>,
+    /// The files of the boxes.
+    pub box_dir: PathBuf,
+    /// `docker`, or a program with the same options.
+    pub box_program: String,
+    /// More options for `docker run`, split at spaces.
+    pub box_args: String,
     /// A shell command whose output `buildq top` shows.
     pub top_command: Option<String>,
     /// Show only the lines that begin with this.
@@ -94,6 +102,10 @@ const KEYS: &[(&str, &str)] = &[
     ("makeflags", "BUILDQ_MAKEFLAGS"),
     ("dir", "BUILDQ_DIR"),
     ("log", "BUILDQ_LOG"),
+    ("box_image", "BUILDQ_BOX_IMAGE"),
+    ("box_dir", "BUILDQ_BOX_DIR"),
+    ("box_program", "BUILDQ_BOX_PROGRAM"),
+    ("box_args", "BUILDQ_BOX_ARGS"),
     ("top_command", "BUILDQ_TOP_COMMAND"),
     ("top_filter", "BUILDQ_TOP_FILTER"),
     ("meminfo", "BUILDQ_MEMINFO"),
@@ -247,6 +259,10 @@ impl Config {
             makeflags: false,
             dir,
             log,
+            box_image: None,
+            box_dir: sys::cache_home(env, home).unwrap_or_default().join("buildq").join("box"),
+            box_program: "docker".into(),
+            box_args: String::new(),
             top_command: None,
             top_filter: String::new(),
             meminfo: None,
@@ -326,8 +342,10 @@ impl Config {
         if c.dir.as_os_str().is_empty() {
             return Err("no place for the state files: set BUILDQ_DIR".into());
         }
-        if c.dir.is_relative() {
-            c.dir = std::env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?.join(&c.dir);
+        for dir in [&mut c.dir, &mut c.box_dir] {
+            if dir.is_relative() {
+                *dir = std::env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?.join(&*dir);
+            }
         }
         if sys::STATE_PATH_TRAVELS && c.dir.to_string_lossy().contains(char::is_whitespace) {
             // The path travels in CARGO_MAKEFLAGS, which is split at spaces.
@@ -374,6 +392,10 @@ impl Config {
             "makeflags" => self.makeflags = switch(v)?,
             "dir" => self.dir = PathBuf::from(v),
             "log" => self.log = (v != "off").then(|| PathBuf::from(v)),
+            "box_image" => self.box_image = (v != "off").then(|| v.into()),
+            "box_dir" => self.box_dir = PathBuf::from(v),
+            "box_program" => self.box_program = v.into(),
+            "box_args" => self.box_args = v.into(),
             "top_command" => self.top_command = (v != "off").then(|| v.into()),
             "top_filter" => self.top_filter = v.into(),
             "meminfo" => self.meminfo = Some(PathBuf::from(v)),

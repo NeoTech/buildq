@@ -127,9 +127,15 @@ pub fn no_effect(setting: &str) -> Option<&'static str> {
         "min_free_processors" => Some("buildq cannot count the free processors on Windows yet"),
         "processors_per_run" => Some("buildq cannot do this on Windows yet"),
         "max_load" => Some("Windows has no load average"),
+        "box_image" | "box_dir" | "box_program" | "box_args" => Some("a box works only on Linux"),
         "swap_max" => Some("on Windows, memory_max counts memory and swap together"),
         _ => None,
     }
+}
+
+/// See `no_effect`.
+pub fn box_limits() -> Option<Vec<String>> {
+    None
 }
 
 /// See `no_effect`.
@@ -221,6 +227,11 @@ pub fn config_home(env: Env) -> Option<PathBuf> {
 
 /// The folder in which programs keep their logs.
 pub fn log_home(env: Env, home: Option<&Path>) -> Option<PathBuf> {
+    folder(env, "LOCALAPPDATA").or_else(|| home.map(|h| h.join("AppData").join("Local")))
+}
+
+/// The folder in which programs keep what they can make again.
+pub fn cache_home(env: Env, home: Option<&Path>) -> Option<PathBuf> {
     folder(env, "LOCALAPPDATA").or_else(|| home.map(|h| h.join("AppData").join("Local")))
 }
 

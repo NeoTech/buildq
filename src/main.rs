@@ -1,6 +1,7 @@
 //! buildq: run several builds on one machine without letting them fight for the
 //! processor and the memory. See README.md and DESIGN.md.
 
+mod boxed;
 mod brake;
 mod config;
 mod idle;
@@ -42,6 +43,7 @@ mod cli {
     use std::ffi::OsString;
     use std::io::Write;
 
+    use crate::boxed::{self, Boxed};
     use crate::config::{environment, Config, Machine};
     use crate::run::{self, Job};
     use crate::{settings, status, sys};
@@ -50,6 +52,7 @@ mod cli {
 Run builds so that they share the processor and the memory.
 
   buildq [--first] [--key NAME] [--] COMMAND...
+  buildq --box COMMIT [--clean] [--first] [--key NAME] [--] COMMAND...
   buildq --status
   buildq top [--once]
   buildq set [NAME VALUE]
@@ -57,6 +60,8 @@ Run builds so that they share the processor and the memory.
 
   --first       go before the other waiting builds
   --key NAME    never run two builds with the same NAME at the same time
+  --box COMMIT  run in a container, with the files of COMMIT and no network
+  --clean       with --box: begin with an empty box
   --status      show the running and the waiting builds
   top           watch all builds live; --once prints one picture and ends
   set           show the settings, or change one in the config file
@@ -74,12 +79,15 @@ To run a program with the name of one of these: buildq -- top
         Top { once: bool },
         Set(Option<(String, String)>),
         Update { check: bool },
-        Run { first: bool, key: Option<String>, command: Vec<OsString> },
+        Run { first: bool, key: Option<String>, commit: Option<String>, clean: bool, command: Vec<OsString> },
     }
 
     pub fn start(args: Vec<OsString>) -> Result<sys::Exit, String> {
         if let Some(exit) = sys::helper(&args) {
             return Ok(exit);
+        }
+        if let Some(ended) = boxed::enter(&args) {
+            return ended;
         }
         let ask = parse(args)?;
         if let Ask::Print(text) = ask {
@@ -95,12 +103,14 @@ To run a program with the name of one of these: buildq -- top
             }
         }
         let machine = Machine::here();
-        if let Ask::Run { first, key, command } = ask {
+        if let Ask::Run { first, key, commit, clean, command } = ask {
             let cfg = Config::load(&environment, &machine)?;
             for n in &cfg.notes {
                 crate::say(n);
             }
-            return run::run(&cfg, &Job { first, key, command });
+            let boxed = commit.map(|c| Boxed::new(&cfg, &c, clean, key.as_deref())).transpose()?;
+            let key = key.or_else(|| boxed.as_ref().map(|b| b.key().to_string()));
+            return run::run(&cfg, &Job { first, key, boxed, command });
         }
         // The views also work when the file has a mistake.
         let (cfg, error) = Config::load_anyway(&environment, &machine)?;
@@ -124,7 +134,7 @@ To run a program with the name of one of these: buildq -- top
     }
 
     fn parse(args: Vec<OsString>) -> Result<Ask, String> {
-        let (mut first, mut key) = (false, None);
+        let (mut first, mut key, mut commit, mut clean) = (false, None, None, false);
         if args.first().is_some_and(|a| a == "top") {
             return match args.get(1) {
                 None => Ok(Ask::Top { once: false }),
@@ -156,11 +166,19 @@ To run a program with the name of one of these: buildq -- top
                     Some(k) if !k.is_empty() => key = Some(k),
                     _ => return Err("--key needs a name".into()),
                 },
+                Some("--box") => match args.next().and_then(|c| c.into_string().ok()) {
+                    Some(c) if !c.is_empty() => commit = Some(c),
+                    _ => return Err("--box needs a commit".into()),
+                },
+                Some("--clean") => clean = true,
                 Some("--status") => return Ok(Ask::Status),
                 Some("--help" | "-h") => return Ok(Ask::Print(HELP.into())),
                 Some("--version" | "-V") => return Ok(Ask::Print(format!("buildq {}\n", env!("CARGO_PKG_VERSION")))),
                 Some(o) if o.starts_with("--key=") && o.len() > 6 => {
                     key = o.strip_prefix("--key=").map(String::from);
+                }
+                Some(o) if o.starts_with("--box=") && o.len() > 6 => {
+                    commit = o.strip_prefix("--box=").map(String::from);
                 }
                 _ => return Err(format!("unknown option {}; try buildq --help", a.to_string_lossy())),
             }
@@ -169,7 +187,10 @@ To run a program with the name of one of these: buildq -- top
         if command.is_empty() {
             return Err("no command; try buildq --help".into());
         }
-        Ok(Ask::Run { first, key, command })
+        if clean && commit.is_none() {
+            return Err("--clean works only with --box".into());
+        }
+        Ok(Ask::Run { first, key, commit, clean, command })
     }
 
     #[cfg(test)]
@@ -184,6 +205,8 @@ To run a program with the name of one of these: buildq -- top
             Ok(Ask::Run {
                 first,
                 key: key.map(String::from),
+                commit: None,
+                clean: false,
                 command: command.split_whitespace().map(OsString::from).collect(),
             })
         }
@@ -204,12 +227,26 @@ To run a program with the name of one of these: buildq -- top
         }
 
         #[test]
+        fn a_box() {
+            let of = |text| match p(text) {
+                Ok(Ask::Run { commit, clean, .. }) => commit.map(|c| (c, clean)),
+                _ => None,
+            };
+            assert_eq!(of("--box HEAD make"), Some(("HEAD".into(), false)));
+            assert_eq!(of("--clean --box=a1 make"), Some(("a1".into(), true)));
+        }
+
+        #[test]
         fn mistakes() {
             for bad in [
                 "",
                 "--first",
                 "--key",
                 "--key=",
+                "--box",
+                "--box=",
+                "--box HEAD",
+                "--clean make",
                 "--frist make",
                 "-x",
                 "--",
