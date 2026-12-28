@@ -46,13 +46,27 @@ command. This is `buildq top`, the live view:
 
 ## Install
 
-You need Linux, macOS or Windows, and Rust 1.88 or later. The command is the same on
-all of them.
+Take the program for your system from the
+[releases](https://github.com/NeoTech/buildq/releases), give it the name `buildq`
+(`buildq.exe` on Windows) and put it in a folder of your `PATH`. On Linux and macOS:
+
+    curl -fLo ~/.local/bin/buildq https://github.com/NeoTech/buildq/releases/latest/download/buildq-linux-x86_64
+    chmod +x ~/.local/bin/buildq
+
+The other files are `buildq-linux-arm64`, `buildq-macos-arm64`, `buildq-macos-x86_64`
+and `buildq-windows-x86_64.exe`. `SHA256SUMS` has their checksums.
+
+Later, `buildq self-update` installs the newest release in the same place, and
+`buildq self-update --check` only looks for one. It needs `curl`. It compares the
+checksum and starts the new program once before it replaces the old one. Builds that
+run or wait go on with the old program.
+
+Or build it, with Rust 1.88 or later. The command is the same on all systems:
 
     cargo install --locked --git https://github.com/NeoTech/buildq
 
-The live view needs the crate `ratatui`. Without it, buildq needs only `libc`, or
-`windows-sys` on Windows:
+The live view needs the crate `ratatui`, and `self-update` the crate `sha2`. Without
+them, buildq needs only `libc`, or `windows-sys` on Windows:
 
     cargo install --locked --git https://github.com/NeoTech/buildq --no-default-features
 

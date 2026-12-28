@@ -108,6 +108,10 @@ The state file has a second bit for this brake, in the byte of the first one. Ve
 0.1.0 takes any value but 0 as "braked", so old and new builds can share one pool. An
 old build does not look at the temperature itself.
 
+`buildq self-update` replaces the program while builds run, so this holds for each new
+version: it must read the records of the version before, and that one must read the new
+records. A version that cannot do this needs another name for the state file.
+
 ## 3. sccache
 
 The sccache server starts the compilers. It has its own job server, with as many

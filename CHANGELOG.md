@@ -1,7 +1,9 @@
 # Changelog
 
-## Not released
+## 0.2.0
 
+- Programs to download for Linux, macOS and Windows, and `buildq self-update`, which
+  installs the newest one. `--check` only looks for it.
 - A brake for a hot drive (Linux): `disk_temp_high`, `disk_temp_low`. Above the high
   value, builds get no new threads and no second build starts.
 - `max_load`: while the load average is above it (twice the number of processors), no

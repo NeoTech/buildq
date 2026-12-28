@@ -1,6 +1,6 @@
 [package]
 name = "buildq"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Run several builds on one machine without letting them fight for processor and memory"
@@ -12,6 +12,7 @@ categories = ["command-line-utilities", "development-tools::build-utils"]
 
 [dependencies]
 ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm"] }
+sha2 = { version = "0.11", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.169"
@@ -34,10 +35,12 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
-default = ["tui"]
-# The live view, `buildq top`. Without it, the only dependency is
+default = ["tui", "self-update"]
+# The live view, `buildq top`. Without both features, the only dependency is
 # libc, or windows-sys on Windows.
 tui = ["dep:ratatui"]
+# `buildq self-update`, with the releases on GitHub.
+self-update = ["dep:sha2"]
 
 [lints.clippy]
 unwrap_used = "deny"
