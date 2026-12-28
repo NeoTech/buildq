@@ -1331,6 +1331,19 @@ fn a_build_sees_only_its_processors() {
     assert_eq!(count(&lab), all);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn builds_that_start_together_get_other_processors() {
+    let lab = Lab::new("side-by-side").set("BUILDQ_PROCESSORS_PER_RUN", 1);
+    let text = "grep Cpus_allowed_list /proc/self/status >$DIR/$0.new; mv $DIR/$0.new $DIR/$0; \
+                until test -e $DIR/go; do sleep 0.05; done";
+    let mut both = [lab.start(&["sh", "-c", text, "a"]), lab.start(&["sh", "-c", text, "b"])];
+    until("both run", || lab.has("a") && lab.has("b"));
+    fs::write(lab.dir.join("go"), "").unwrap();
+    both.iter_mut().for_each(ok);
+    assert_ne!(lab.read("a"), lab.read("b"));
+}
+
 // ---- real cargo ----------------------------------------------------------------
 
 /// Counts compiler processes; each one waits until PEAK of them ran at once.

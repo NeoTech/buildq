@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- `processors_per_run`: a new build gets the processors that the fewest running builds
+  use. Before, builds beside each other shared half of theirs while others were idle.
+
 ## 0.2.0
 
 - Programs to download for Linux, macOS and Windows, and `buildq self-update`, which

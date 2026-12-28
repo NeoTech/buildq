@@ -27,28 +27,39 @@ pub fn no_effect(_setting: &str) -> Option<&'static str> {
     None
 }
 
-/// Which of the `all` processors the build in this place uses: neighbours in the
-/// table overlap by a half, so that a few builds fill the whole machine.
-fn window(all: &[usize], n: usize, place: usize) -> Vec<usize> {
-    let begin = place * n.div_ceil(2) % all.len().max(1);
-    all.iter().cycle().skip(begin).take(n.min(all.len())).copied().collect()
+/// The `n` processors of `all` that the fewest `others` use, so that builds stand
+/// on top of each other only when there is no free place left.
+fn least_used(all: &[usize], n: usize, others: &[Vec<usize>]) -> Vec<usize> {
+    let mut all = all.to_vec();
+    all.sort_by_key(|c| others.iter().filter(|o| o.contains(c)).count());
+    all.truncate(n);
+    all
 }
 
-/// From now on this thread and what it starts see only `n` processors.
-pub fn use_processors(n: usize, place: usize) -> io::Result<()> {
-    let size = std::mem::size_of::<libc::cpu_set_t>();
+/// The processors that a process may use; 0 is this thread.
+fn processors_of(pid: i32) -> io::Result<Vec<usize>> {
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    check(unsafe { libc::sched_getaffinity(0, size, &mut set) })?;
+    check(unsafe { libc::sched_getaffinity(pid, SET, &mut set) })?;
+    Ok((0..SET * 8).filter(|c| unsafe { libc::CPU_ISSET(*c, &set) }).collect())
+}
+
+const SET: usize = std::mem::size_of::<libc::cpu_set_t>();
+
+/// From now on this thread and what it starts see only `n` processors. `others`
+/// are the builds that run.
+pub fn use_processors(n: usize, others: &[i32]) -> io::Result<()> {
     // A caller may have fewer already (taskset); stay inside of those.
-    let all: Vec<usize> = (0..size * 8).filter(|c| unsafe { libc::CPU_ISSET(*c, &set) }).collect();
+    let all = processors_of(0)?;
     if all.len() <= n {
         return Ok(());
     }
-    unsafe { libc::CPU_ZERO(&mut set) };
-    for c in window(&all, n, place) {
+    // One that ended just now uses nothing.
+    let others: Vec<_> = others.iter().filter_map(|pid| processors_of(*pid).ok()).collect();
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for c in least_used(&all, n, &others) {
         unsafe { libc::CPU_SET(c, &mut set) };
     }
-    check(unsafe { libc::sched_setaffinity(0, size, &set) }).map(|_| ())
+    check(unsafe { libc::sched_setaffinity(0, SET, &set) }).map(|_| ())
 }
 
 pub(super) const SIGNALS: i32 = 64;
@@ -566,17 +577,22 @@ fn limits() -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::window;
+    use super::least_used;
 
     #[test]
-    fn neighbours_get_other_processors() {
+    fn builds_get_other_processors() {
         let all: Vec<usize> = (0..8).collect();
-        assert_eq!(window(&all, 4, 0), [0, 1, 2, 3]);
-        assert_eq!(window(&all, 4, 1), [2, 3, 4, 5]);
-        assert_eq!(window(&all, 4, 3), [6, 7, 0, 1]);
-        assert_eq!(window(&all, 4, 4), window(&all, 4, 0));
-        assert_eq!(window(&[2, 5, 7], 1, 1), [5]);
-        assert_eq!(window(&all, 9, 5).len(), 8);
-        assert!(window(&[], 3, 2).is_empty());
+        let low = vec![0, 1, 2, 3];
+        let high = vec![4, 5, 6, 7];
+        assert_eq!(least_used(&all, 4, &[]), low);
+        assert_eq!(least_used(&all, 4, std::slice::from_ref(&low)), high);
+        assert_eq!(least_used(&all, 4, std::slice::from_ref(&high)), low);
+        // Full: a third one shares, and with the smaller crowd.
+        assert_eq!(least_used(&all, 4, &[low.clone(), high.clone()]), low);
+        assert_eq!(least_used(&all, 4, &[low.clone(), high, low]), [4, 5, 6, 7]);
+        // One that may use everything does not count against a place.
+        assert_eq!(least_used(&all, 2, &[all.clone(), vec![0, 1]]), [2, 3]);
+        assert_eq!(least_used(&[2, 5, 7], 1, &[vec![2]]), [5]);
+        assert!(least_used(&[], 3, &[]).is_empty());
     }
 }

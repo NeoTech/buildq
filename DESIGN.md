@@ -154,9 +154,12 @@ weight 100, a build has 50.
 
 The weight shares the time, but it does not make a program smaller. One that starts
 a thread for each processor kept 44 threads busy in a build that counted as one.
-`processors_per_run` gives a build a window of processors (`sched_setaffinity`),
-and such programs then start fewer threads. Neighbours in the table overlap by a
-half. It is off by default, because a build that is alone gets slower.
+`processors_per_run` gives a build a set of processors (`sched_setaffinity`), and
+such programs then start fewer threads. A build that starts takes the processors
+that the fewest running builds may use, under the mutex, so that two that start
+together do not take the same ones. Fixed places that overlapped by a half left a
+quarter of a machine idle while three builds shared the rest. It is off by default,
+because a build that is alone gets slower.
 
 systemd-run and the command must not be mixed up: if systemd-run fails, buildq
 goes on without a scope; if the command fails, that is the result. So
