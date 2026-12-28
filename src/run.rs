@@ -8,6 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
+use crate::boxed::Boxed;
 use crate::config::Config;
 use crate::idle::{too_few, Idle, Meter};
 use crate::pool::Pool;
@@ -38,6 +39,8 @@ pub fn is_young(age_ms: u64) -> bool {
 pub struct Job {
     pub first: bool,
     pub key: Option<String>,
+    /// Run the command in a container.
+    pub boxed: Option<Boxed>,
     pub command: Vec<OsString>,
 }
 
@@ -45,11 +48,19 @@ pub struct Job {
 
 pub fn run(cfg: &Config, job: &Job) -> Result<Exit, String> {
     if inside_a_run(cfg) {
+        if job.boxed.is_some() {
+            return Err("--box does not work inside another build".into());
+        }
         // The outer build has its place and its threads. A second place could
         // wait for the first one for ever.
         return Ok(sys::become_command(&job.command).unwrap_or_else(|e| cannot_run(job, &e)));
     }
-    sys::guarded(|guard| keep(cfg, job, guard))
+    let ended = sys::guarded(|guard| keep(cfg, job, guard));
+    // Also here: somebody may have killed the other process.
+    if let Some(b) = &job.boxed {
+        b.remove();
+    }
+    ended
 }
 
 fn inside_a_run(cfg: &Config) -> bool {
@@ -78,7 +89,7 @@ fn keep(cfg: &Config, job: &Job, guard: &mut Guard) -> Result<Exit, String> {
     let mut live = Live::new(cfg.clone(), None);
     let shared = Shared::open(&cfg.dir)?;
     let arrived = Instant::now();
-    let text = show_command(&job.command);
+    let text = job.boxed.as_ref().map(Boxed::label).unwrap_or_default() + &show_command(&job.command);
     let mut told = Told::new();
 
     // Get a place in the table.
@@ -110,7 +121,11 @@ fn keep(cfg: &Config, job: &Job, guard: &mut Guard) -> Result<Exit, String> {
         let waited = arrived.elapsed();
         told.started(waited);
         let started = Instant::now();
-        let exit = run_command(&mut live, job, &mut pool, slot, guard)?;
+        let exit = run_command(&mut live, job, &mut pool, slot, guard);
+        if let Some(b) = &job.boxed {
+            b.remove();
+        }
+        let exit = exit?;
         if let Some(path) = &cfg.log {
             if let Err(e) = log::append(path, waited, started.elapsed(), exit, job.key.as_deref(), &text) {
                 say(&format!("cannot write the log {}: {e}", path.display()));
@@ -245,11 +260,13 @@ fn run_command(live: &mut Live, job: &Job, pool: &mut Pool, slot: usize, guard: 
         swap_max: cfg.swap_max,
     });
     pool.balance();
-    if let Started::Failed(e) = guard.start(bounds, &job.command, &env)? {
+    let inside = job.boxed.as_ref().map(|b| b.command(&job.command));
+    let command = inside.as_ref().unwrap_or(&job.command);
+    if let Started::Failed(e) = guard.start(bounds, command, &env)? {
         return Ok(cannot_run(job, &e));
     }
 
-    let mut pause = guard.freezer().map(Pause::new);
+    let mut pause = guard.freezer().map(|f| Pause::new(f, job.boxed.as_ref()));
     let mut wait = 0;
     let (mut told_brake, mut told_heat) = (false, false);
     loop {
@@ -281,16 +298,18 @@ fn run_command(live: &mut Live, job: &Job, pool: &mut Pool, slot: usize, guard: 
 }
 
 /// A build above `max_runs` stands still until it is its turn again.
-struct Pause {
+struct Pause<'a> {
     freezer: Freezer,
+    /// Its container is not in the scope.
+    boxed: Option<&'a Boxed>,
     since: Option<Instant>,
     /// Somebody waits for a file that this build has locked, so it must go on.
     needed: bool,
 }
 
-impl Pause {
-    fn new(freezer: Freezer) -> Pause {
-        Pause { freezer, since: None, needed: false }
+impl Pause<'_> {
+    fn new(freezer: Freezer, boxed: Option<&Boxed>) -> Pause<'_> {
+        Pause { freezer, boxed, since: None, needed: false }
     }
 
     /// True while the build stands still.
@@ -311,7 +330,7 @@ impl Pause {
                 say(&format!("more builds run than max_runs ({limit}): this one stands still until its turn"));
             }
             (false, Some(since)) => {
-                if self.freezer.freeze(false).is_err() {
+                if self.freezer.freeze(false).is_err() || !self.boxed.is_none_or(Boxed::goes_on) {
                     return true;
                 }
                 self.since = None;
@@ -322,14 +341,18 @@ impl Pause {
         }
         // It takes a moment until all processes stand. Before that they may still
         // use their threads.
-        if self.since.is_some() && !pool.record().frozen && self.freezer.is_frozen() {
+        if self.since.is_some()
+            && !pool.record().frozen
+            && self.freezer.is_frozen()
+            && self.boxed.is_none_or(Boxed::stands_still)
+        {
             pool.freeze();
         }
         self.since.is_some()
     }
 }
 
-impl Drop for Pause {
+impl Drop for Pause<'_> {
     /// What stays after the build, such as a server, must not stand still.
     fn drop(&mut self) {
         if self.since.is_some() {

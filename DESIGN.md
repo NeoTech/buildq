@@ -249,8 +249,23 @@ only while that build is alive, because a server or a terminal can inherit it.
 ## 7. Containers
 
 The pipe is a file of the machine, so a container does not see it. cargo then
-prints a warning and uses its normal job count. It is possible to mount the
-state folder into the container and pass the variable; this is not tested.
+prints a warning and uses its normal job count.
+
+`--box` mounts the pipe, and only that. The command of such a build is buildq
+itself (`src/boxed.rs`): it copies the commit and starts `docker run`. So the queue,
+the signals and the exit code work as always. What is different:
+
+- The container is a child of the Docker service, not of the build. Both halves of
+  buildq remove it by its name at the end. If both are killed, the next build in
+  that box removes it by its label.
+- A freezer holds only `docker run`. So the container is paused too, and the threads
+  go back only after both stand still.
+- The code can write to its box, so nothing there is trusted: the next build compares
+  the files with the commit and follows no link. A file that has not changed keeps
+  its time, or each build would begin again.
+- The code can write to the pipe and put too many threads into it, or keep some. The
+  pipe belongs to this build alone, the processors of the container are fixed, and
+  all threads come back when the build ends. So that can only change the speed.
 
 ## 8. The live view
 

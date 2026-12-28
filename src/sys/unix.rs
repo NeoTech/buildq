@@ -78,6 +78,11 @@ pub fn log_home(env: Env, home: Option<&Path>) -> Option<PathBuf> {
     folder(env, "XDG_STATE_HOME").or_else(|| home.map(|h| h.join(".local/state")))
 }
 
+/// The folder in which programs keep what they can make again.
+pub fn cache_home(env: Env, home: Option<&Path>) -> Option<PathBuf> {
+    folder(env, "XDG_CACHE_HOME").or_else(|| home.map(|h| h.join(".cache")))
+}
+
 /// The folder of the shared state, if no setting names one. All builds of the
 /// user must find the same one, so this does not look at the environment: a
 /// build started without XDG_RUNTIME_DIR (cron, ssh) belongs to the others.

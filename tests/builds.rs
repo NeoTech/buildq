@@ -1304,6 +1304,166 @@ fn a_frozen_build_can_be_ended() {
     until("it is gone", || !alive(command));
 }
 
+/// A stand-in for docker. Its container is a normal program in the folder of the box.
+#[cfg(target_os = "linux")]
+const DOCKER: &str = r#"#!/bin/bash
+echo "$@" >>"$DIR/docker.log"
+state=$DIR/container
+set_state() { echo "$1" >"$state.new" && mv "$state.new" "$state"; }
+case $1 in
+inspect) exec cat "$state" ;;
+pause) set_state paused ;;
+unpause) set_state running ;;
+rm) rm -f "$state" ;;
+run)
+    for a; do
+        shift
+        case $a in
+        --volume=*:/box/src) src=${a#*=} src=${src%:*} ;;
+        image) break ;;
+        esac
+    done
+    cd "$src" || exit
+    set_state running
+    "$@"
+    r=$?
+    rm -f "$state"
+    exit $r
+    ;;
+esac
+"#;
+
+/// A repository with one commit, and buildq in it.
+#[cfg(target_os = "linux")]
+fn box_lab(name: &str) -> Lab {
+    let lab = Lab::new(name);
+    let docker = lab.script("docker", DOCKER);
+    let dir = lab.dir.join("boxes").display().to_string();
+    let lab = lab.set("BUILDQ_BOX_PROGRAM", docker).set("BUILDQ_BOX_IMAGE", "image").set("BUILDQ_BOX_DIR", dir);
+    fs::create_dir(lab.dir.join("repo")).unwrap();
+    git(&lab, &["init", "--quiet"]);
+    commit(&lab, "one");
+    lab
+}
+
+#[cfg(target_os = "linux")]
+fn git(lab: &Lab, args: &[&str]) {
+    let who = ["-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"];
+    let done = Command::new("git").args(who).args(args).current_dir(lab.dir.join("repo")).status().unwrap();
+    assert!(done.success(), "{args:?}");
+}
+
+#[cfg(target_os = "linux")]
+fn commit(lab: &Lab, text: &str) {
+    fs::write(lab.dir.join("repo/file"), text).unwrap();
+    git(lab, &["add", "."]);
+    git(lab, &["commit", "--quiet", "-m", text]);
+}
+
+#[cfg(target_os = "linux")]
+fn boxed(lab: &Lab, args: &[&str]) -> Command {
+    let mut c = lab.cmd(args);
+    c.current_dir(lab.dir.join("repo")).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_box_has_the_files_of_the_commit() {
+    let lab = box_lab("box-files");
+    let run = |args: &[&str]| output_of(boxed(&lab, args).spawn().unwrap());
+    fs::write(lab.dir.join("repo/open"), "not committed").unwrap();
+    fs::write(lab.dir.join("repo/file"), "changed").unwrap();
+    let out = run(&["--box", "HEAD", "sh", "-c", "ls; cat file; touch left; exit 7"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "file\none", "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(7));
+    let log = lab.read("docker.log");
+    for part in ["--network=none", "--cap-drop=ALL", "--user=", "--cpuset-cpus=", "--env=CARGO_MAKEFLAGS=-j4"] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+    assert!(lab.read("runs.log").contains("box "), "{}", lab.read("runs.log"));
+
+    // What the last build wrote is gone, and another commit has other files.
+    commit(&lab, "two");
+    let out = run(&["--box=HEAD", "sh", "-c", "ls; cat file"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "file\nopen\ntwo");
+    let out = run(&["--clean", "--box=HEAD~1", "cat", "file"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "one");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_box_that_cannot_work_says_why() {
+    let lab = box_lab("box-wrong");
+    let fails = |c: &mut Command, why: &str| {
+        let out = output_of(c.spawn().unwrap());
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.code() == Some(125) && err.contains(why), "{err}");
+    };
+    fails(&mut boxed(&lab, &["--box", "nothing", "true"]), "no commit `nothing`");
+    fails(&mut boxed(&lab, &["--box", "--all", "true"]), "no commit `--all`");
+    fails(boxed(&lab, &["--box", "HEAD", "true"]).env("BUILDQ_BOX_IMAGE", "off"), "box_image");
+    fails(boxed(&lab, &["--box", "HEAD", "true"]).env("BUILDQ_BOX_DIR", "/a:b"), "box_dir");
+    assert!(!lab.has("docker.log"));
+    let inner = [env!("CARGO_BIN_EXE_buildq"), "--box", "HEAD", "true"];
+    fails(&mut boxed(&lab, &inner), "inside another build");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_box_has_one_build_at_a_time_and_goes_with_it() {
+    let lab = box_lab("box-end");
+    let sleep = "touch $DIR/works; exec sleep 600";
+    let mut a = Kill(boxed(&lab, &["--box", "HEAD", "sh", "-c", sleep]).spawn().unwrap());
+    until("a works", || lab.has("works"));
+    let mut b = Kill(boxed(&lab, &["--box", "HEAD", "true"]).spawn().unwrap());
+    lab.until_status("waiting  1");
+    assert!(lab.status().contains("box "), "{}", lab.status());
+    signal(a.0.id(), libc::SIGTERM);
+    assert!(!end_of(&mut a.0).success());
+    assert!(lab.read("docker.log").contains(&format!("rm --force buildq-box-{}", a.0.id())));
+    ok(&mut b);
+}
+
+/// Nobody tells docker when buildq is killed, but the other half of buildq does.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_box_goes_also_after_a_hard_kill() {
+    for half in ["front", "keeper"] {
+        let lab = box_lab(&format!("box-{half}"));
+        let a = Kill(boxed(&lab, &["--box", "HEAD", "sh", "-c", "touch $DIR/works; exec sleep 600"]).spawn().unwrap());
+        until("it works", || lab.has("works"));
+        let pid = if half == "front" { a.0.id() } else { child_of(a.0.id()) };
+        signal(pid, libc::SIGKILL);
+        let gone = format!("rm --force buildq-box-{}", a.0.id());
+        until("the container is gone", || lab.read("docker.log").contains(&gone));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_container_of_a_frozen_build_stands_still() {
+    let lab = box_lab("box-frozen").set("BUILDQ_SCOPE", "on");
+    config(&lab, "threads = 4\nmax_runs = 2\n");
+    let mut a = lab.sh("until [ -e $DIR/go ]; do sleep 0.02; done");
+    lab.until_status("running  1");
+    let wait = "touch $DIR/works; until [ -e $DIR/end ]; do sleep 0.02; done";
+    let mut b = Kill(boxed(&lab, &["--box", "HEAD", "sh", "-c", wait]).spawn().unwrap());
+    until("b works", || lab.has("works"));
+    let scope = fs::read_to_string(format!("/proc/{}/cgroup", child_of(child_of(b.0.id())))).unwrap();
+    if !scope.trim_end().ends_with(".scope") {
+        return;
+    }
+    assert!(lab.run(&["set", "max_runs", "1"]).status.success());
+    lab.until_status("frozen");
+    until("the container stands still", || lab.read("container") == "paused\n");
+    lab.touch("go");
+    ok(&mut a);
+    until("the container goes on", || lab.read("container") == "running\n");
+    lab.touch("end");
+    ok(&mut b);
+}
+
 #[test]
 fn set_keeps_the_file_the_link_and_the_changes_of_others() {
     let lab = Lab::new("set");
