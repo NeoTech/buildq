@@ -86,7 +86,8 @@ Put `buildq` before each build, in every terminal:
 - The exit code, the input, the output and signals such as Ctrl-C are those of
   the command.
 - Errors of buildq itself give exit code 125. Code 126 means that the command
-  could not run, 127 that it was not found.
+  could not run, 127 that it was not found, and 122 that the guard refused it (see
+  "The guard").
 - To run a program that is itself called `top` or `set`: `buildq -- top`.
 - `buildq` inside a script that already runs under buildq does nothing extra.
   It uses the place that the script has. Options such as `--key` are then
@@ -127,7 +128,8 @@ That is the case for which buildq was made.
 - All agents must run as the same user and see the same files. For agents in
   containers, see "Limits".
 - Code that you do not trust, such as a pull request of a stranger, belongs in a
-  box: see the next section.
+  box: see the next section. The guard after it refuses such a build when an agent
+  forgets the box.
 
 ## Code that you do not trust
 
@@ -169,6 +171,77 @@ cache that the box can write to must not be the one of your own builds.
 A container uses the kernel of your machine. It stops code that takes what it can
 reach. It is no wall against somebody who knows a new hole in the kernel; use a
 virtual machine for that.
+
+## The guard
+
+It is easy to forget `--box`. With the guard, buildq refuses a build without it when the
+folder has commits of somebody that you do not trust. It is off until you name the
+people that you trust, in the config file:
+
+    guard_trusted = ann@example.com, Build Robot, noreply@github.com
+    guard_base = origin/main, upstream/main
+
+Before a build waits in the queue, buildq looks at the git worktree of the folder in
+which it was called. It takes the commits of `HEAD` that are in no branch of
+`guard_base`. If the author **or** the committer of one of them is not in
+`guard_trusted`, the build does not start:
+
+    buildq: refused: this code has a commit of somebody who is not trusted
+      commit: 5a83ac4d07a5c3a1f8c1f2ab7f5f13a7a5e3b9d2
+      author: Sam Stranger <sam@example.org>
+      not in origin/main, upstream/main; if it was merged there, `git fetch` first
+      folder: /home/me/project
+    Code that is not trusted runs only in a box:
+      buildq --box 0c1d2e3f4a5b cargo test
+
+The exit code is 122, and nothing was started. `buildq --status` says if the guard is on.
+
+**It is a guard against mistakes, not against an attacker.** Everybody can write any name
+into a commit. The box is the protection; the guard only reminds you of it.
+
+- **`guard_trusted`**: names and addresses, with commas between them. An entry with an
+  `@` is compared with the address, upper and lower case are the same. Any other entry
+  is compared with the name, exactly. A commit that was made on the website of GitHub, such
+  as a merge, has the committer `noreply@github.com`. Its author counts too, so it is
+  safe to add that address.
+- **`guard_base`**: branches in which all commits are trusted, because somebody looked at
+  them before the merge. `origin/main` is what the last `git fetch` got from there; a tag
+  or a branch of your own with that name does not count. For your own branch `main`, write
+  `refs/heads/main`. When none of the branches is there, the whole history counts:
+  a project with only trusted commits still builds, and else the message says which
+  branches are missing.
+- **`guard_allow`**: full ids of commits that you have read. Such a commit may run without a
+  box, with all that is before it. A commit that comes later is refused again, and so is
+  an older one alone. There is no option for the command line, so that nobody gets
+  used to it:
+
+      guard_allow = 5a83ac4d07a5c3a1f8c1f2ab7f5f13a7a5e3b9d2   # read on 3 May
+
+- Each of the three can be there several times; the lines add up. They count only in the
+  config file, not as variables. A wrong name that begins with `guard` stops new builds.
+- **A trusted merge** on top of outside commits changes nothing: they still count. So do
+  the commits of a merge that is not committed yet.
+- **When it cannot be told** whose code it is, the build is refused and the message says
+  why: git is missing, fails, or needs more than 10 s; the worktree has lost its
+  repository; or a shallow clone ends before a trusted commit (`git fetch --unshallow`).
+- A bare clone is treated as any other. A folder that is in no repository, and a
+  repository without a commit, are not refused.
+
+**What it does not see:**
+
+- Changes that are not committed, whoever made them: a patch, `git merge --squash`,
+  `git cherry-pick --no-commit`, files that git ignores, code from an archive.
+- Commits that somebody changed to a trusted name, for example with a squash.
+- Another folder that the command uses. It sees `sh -c "cd FOLDER && ..."` (also with
+  `;`, and with bash, dash, zsh or ksh) when that is the first thing in the script and
+  FOLDER is a plain name, and `git -C FOLDER`. It does not see a variable in the name, a
+  `cd` later on, `make -C`, `--manifest-path`, or a script that goes elsewhere. A
+  `buildq` inside such a script looks again, in its own folder.
+- Submodules, dependencies, and a repository around the one of the folder.
+- A checkout while the build waits in the queue.
+- Whose repository `origin` is. In a clone of a stranger's fork, `origin/main` is the
+  branch of that stranger.
+- Builds that somebody starts without buildq, or with another file in `BUILDQ_CONFIG`.
 
 ## The live view
 
@@ -248,6 +321,9 @@ the others.
 | `box_args` | `BUILDQ_BOX_ARGS` | empty | more options for `docker run`, split at spaces | a new buildq |
 | `box_dir` | `BUILDQ_BOX_DIR` | `~/.cache/buildq/box` | the files of the boxes; no `:` in the name | a new buildq |
 | `box_program` | `BUILDQ_BOX_PROGRAM` | `docker` | the program for containers | a new buildq |
+| `guard_trusted` | none | `off` | whose commits may run without a box; see "The guard" | a new buildq |
+| `guard_base` | none | empty | the branches whose commits are all trusted | a new buildq |
+| `guard_allow` | none | empty | commits that you have read | a new buildq |
 | `dir` | `BUILDQ_DIR` | `/run/user/<your id>/buildq` | the shared state; no spaces in the name | a new buildq |
 
 Sizes are written as `8G`, `512M`, `20%` (of the memory of the machine) or
@@ -258,7 +334,7 @@ Sizes are written as `8G`, `512M`, `20%` (of the memory of the machine) or
 - **A mistake in the file** does not stop a running build. It keeps its old
   values, and `--status` and the view say what is wrong. A new build stops with
   the message.
-- An unknown name gives a note and nothing else.
+- An unknown name gives a note and nothing else, except one that begins with `guard`.
 - Put `threads`, `max_threads_per_run`, `max_runs` and `dir` in the file, not in
   the environment of one terminal. All builds must agree about them.
 

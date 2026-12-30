@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+- A guard: code with commits of people that you do not trust runs only with `--box`.
+  Off until `guard_trusted` is in the config file. A build that it refuses never
+  waits in the queue, names the commit and the right call, and ends with exit code 122.
+  New settings, only in the config file: `guard_trusted`, `guard_base`, `guard_allow`.
+  It is against mistakes, not against an attacker: README.md says what it does not see.
+
 ## 0.4.0
 
 - `buildq --box COMMIT` runs the command in a container (Linux, Docker), for code that

@@ -1464,6 +1464,317 @@ fn the_container_of_a_frozen_build_stands_still() {
     ok(&mut b);
 }
 
+// ---- the guard -----------------------------------------------------------------
+
+/// A repository in `repo` in which one trusted branch is known, `origin/main`. Its
+/// only commit is of somebody who is not trusted.
+fn guard_lab(name: &str) -> Lab {
+    let lab = Lab::new(name);
+    guard_config(&lab, "guard_base = origin/main, upstream/main\n");
+    fs::create_dir(lab.dir.join("repo")).unwrap();
+    by(&lab, "out", &["init", "--quiet"]);
+    by(&lab, "out", &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    change(&lab, "out", "one");
+    by(&lab, "out", &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    lab
+}
+
+fn guard_config(lab: &Lab, more: &str) {
+    let text = format!("threads = 4\nmin_free_memory = off\nguard_trusted = ann@example.com, Merge Robot\n{more}");
+    fs::write(lab.dir.join("config"), text).unwrap();
+}
+
+/// git in `repo`, as AUTHOR or as AUTHOR/COMMITTER.
+fn by(lab: &Lab, who: &str, args: &[&str]) -> String {
+    let (author, committer) = who.split_once('/').unwrap_or((who, who));
+    let mut c = Command::new("git");
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("GIT_")) {
+        c.env_remove(k);
+    }
+    c.args(["-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"]).args(args);
+    c.env("GIT_AUTHOR_NAME", format!("The {author}")).env("GIT_AUTHOR_EMAIL", format!("{author}@example.com"));
+    c.env("GIT_COMMITTER_NAME", format!("The {committer}"));
+    c.env("GIT_COMMITTER_EMAIL", format!("{committer}@example.com"));
+    let out = c.current_dir(lab.dir.join("repo")).stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A commit with a file of its own. Returns its id.
+fn change(lab: &Lab, who: &str, text: &str) -> String {
+    fs::write(lab.dir.join("repo").join(text), text).unwrap();
+    by(lab, who, &["add", "."]);
+    by(lab, who, &["commit", "--quiet", "-m", text]);
+    by(lab, who, &["rev-parse", "HEAD"])
+}
+
+/// Exit code and messages of buildq in this folder.
+fn guarded(lab: &Lab, folder: impl AsRef<Path>, args: &[&str]) -> (Option<i32>, String) {
+    let mut c = lab.cmd(args);
+    // `join` with a whole path gives that path.
+    c.current_dir(lab.dir.join(folder)).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = output_of(c.spawn().unwrap());
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[track_caller]
+fn runs(lab: &Lab, folder: impl AsRef<Path>) {
+    let (code, err) = guarded(lab, folder, &["sh", "-c", "exit 7"]);
+    assert_eq!(code, Some(7), "{err}");
+}
+
+#[track_caller]
+fn refuses(lab: &Lab, folder: impl AsRef<Path>, why: &str) -> String {
+    let (code, err) = guarded(lab, folder, &["sh", "-c", "exit 7"]);
+    assert!(code == Some(122) && err.contains("refused: ") && err.contains(why), "{code:?}, not `{why}`: {err}");
+    err
+}
+
+#[test]
+fn the_guard_names_the_commit_and_the_right_call() {
+    let lab = guard_lab("guard-names");
+    runs(&lab, "repo");
+    change(&lab, "ann", "two");
+    runs(&lab, "repo");
+    fs::remove_dir_all(lab.dir.join("state")).unwrap();
+    let id = change(&lab, "out", "three");
+    let (code, err) = guarded(&lab, "repo", &["--key", "k", "sh", "-c", "touch $DIR/ran"]);
+    assert_eq!(code, Some(122), "{err}");
+    let call = format!("buildq --box {} --key k sh -c 'touch $DIR/ran'\n", &id[..12]);
+    for part in [&id, "author: The out <out@example.com>", "not in origin/main", &call] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    assert!(!lab.has("ran") && !lab.has("state"), "it was in the queue");
+    // Newer commits do not hide it, and the newest outside one is named.
+    change(&lab, "ann", "four");
+    refuses(&lab, "repo", &id);
+    let id = change(&lab, "out", "five");
+    refuses(&lab, "repo", &format!("{id}\n  author: The out <out@example.com>\n  and 1 more"));
+    // Once it is in a trusted branch, all is well. Without the setting too.
+    by(&lab, "ann", &["update-ref", "refs/remotes/upstream/main", "HEAD"]);
+    runs(&lab, "repo");
+    by(&lab, "ann", &["update-ref", "-d", "refs/remotes/upstream/main"]);
+    refuses(&lab, "repo", &id);
+    fs::write(lab.dir.join("config"), "threads = 4\nmin_free_memory = off\n").unwrap();
+    runs(&lab, "repo");
+}
+
+#[test]
+fn the_guard_looks_at_author_and_committer() {
+    let lab = guard_lab("guard-both");
+    for who in ["ann/out", "out/ann"] {
+        change(&lab, who, "x");
+        let err = refuses(&lab, "repo", "author: ");
+        assert!(err.contains("committer: "), "{err}");
+        by(&lab, "ann", &["reset", "--quiet", "--hard", "origin/main"]);
+    }
+    change(&lab, "ann", "x");
+    runs(&lab, "repo");
+}
+
+#[test]
+fn a_trusted_merge_does_not_make_the_commits_below_it_trusted() {
+    let lab = guard_lab("guard-merge");
+    by(&lab, "ann", &["checkout", "--quiet", "-b", "theirs"]);
+    let id = change(&lab, "out", "theirs");
+    by(&lab, "ann", &["checkout", "--quiet", "main"]);
+    change(&lab, "ann", "mine");
+    runs(&lab, "repo");
+    // Not committed yet, but the files are here.
+    by(&lab, "ann", &["merge", "--quiet", "--no-ff", "--no-commit", "theirs"]);
+    refuses(&lab, "repo", &id);
+    by(&lab, "ann", &["commit", "--quiet", "-m", "merge"]);
+    refuses(&lab, "repo", &id);
+}
+
+#[test]
+fn changes_without_a_commit_are_not_refused() {
+    let lab = guard_lab("guard-open");
+    fs::write(lab.dir.join("repo/one"), "changed").unwrap();
+    fs::write(lab.dir.join("repo/new"), "new").unwrap();
+    by(&lab, "ann", &["add", "new"]);
+    runs(&lab, "repo");
+}
+
+#[test]
+fn the_guard_sees_a_detached_head_and_each_worktree() {
+    let lab = guard_lab("guard-head");
+    let id = change(&lab, "out", "two");
+    by(&lab, "ann", &["checkout", "--quiet", "--detach"]);
+    refuses(&lab, "repo", &id);
+    by(&lab, "ann", &["worktree", "add", "--quiet", "../clean", "origin/main"]);
+    runs(&lab, "clean");
+    by(&lab, "ann", &["checkout", "--quiet", "origin/main"]);
+    runs(&lab, "repo");
+    by(&lab, "ann", &["worktree", "add", "--quiet", "../theirs", "main"]);
+    fs::create_dir(lab.dir.join("theirs/deep")).unwrap();
+    refuses(&lab, "theirs/deep", &id);
+    // A worktree whose repository is gone: nobody can tell what this was.
+    fs::rename(lab.dir.join("repo"), lab.dir.join("moved")).unwrap();
+    refuses(&lab, "theirs", "git rev-parse does not work here");
+}
+
+#[test]
+fn without_a_repository_or_a_commit_the_guard_is_quiet() {
+    let lab = guard_lab("guard-none");
+    // The folder of the tests can be in a repository.
+    let outside = std::env::temp_dir().join(format!("buildq-guard-{}", std::process::id()));
+    fs::create_dir_all(&outside).unwrap();
+    runs(&lab, &outside);
+    fs::remove_dir_all(&outside).unwrap();
+    fs::create_dir(lab.dir.join("empty")).unwrap();
+    by(&lab, "ann", &["init", "--quiet", "../empty"]);
+    runs(&lab, "empty");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_without_a_working_git_is_refused() {
+    let lab = guard_lab("guard-git");
+    fs::create_dir(lab.dir.join("bin")).unwrap();
+    let path = lab.dir.join("bin").display().to_string();
+    let lab = lab.set("PATH", path);
+    let (code, err) = guarded(&lab, "repo", &["/bin/sh", "-c", "exit 7"]);
+    assert!(code == Some(122) && err.contains("cannot run git"), "{err}");
+    lab.script("bin/git", "#!/bin/sh\necho broken >&2\nexit 3\n");
+    let (code, err) = guarded(&lab, "repo", &["/bin/sh", "-c", "exit 7"]);
+    assert!(code == Some(122) && err.contains("broken"), "{err}");
+}
+
+#[test]
+fn the_guard_looks_into_a_bare_clone() {
+    let lab = guard_lab("guard-bare");
+    by(&lab, "ann", &["clone", "--quiet", "--bare", ".", "../bare"]);
+    // It has no branches of other repositories, so the first commit counts.
+    refuses(&lab, "bare", "no trusted branch is here");
+    guard_config(&lab, "guard_base = refs/heads/main\n");
+    runs(&lab, "bare");
+}
+
+#[test]
+fn a_missing_trusted_branch_is_named() {
+    let lab = guard_lab("guard-base");
+    guard_config(&lab, "guard_base = upstream/main, origin/trunk\n");
+    let err = refuses(&lab, "repo", "missing: upstream/main, origin/trunk");
+    assert!(err.contains("git fetch") && err.contains("guard_base"), "{err}");
+    // Neither a tag nor an own branch of that name takes its place.
+    by(&lab, "ann", &["tag", "upstream/main"]);
+    by(&lab, "ann", &["branch", "origin/trunk"]);
+    refuses(&lab, "repo", "no trusted branch is here");
+    guard_config(&lab, "");
+    refuses(&lab, "repo", "guard_base names no trusted branch");
+    // A project with only trusted commits needs no such branch.
+    by(&lab, "ann", &["checkout", "--quiet", "--orphan", "own"]);
+    change(&lab, "ann", "own");
+    runs(&lab, "repo");
+}
+
+#[test]
+fn a_shallow_clone_hides_nothing() {
+    let lab = guard_lab("guard-shallow");
+    change(&lab, "out", "two");
+    change(&lab, "ann", "three");
+    let from = format!("file://{}/repo", lab.dir.display().to_string().replace('\\', "/"));
+    by(&lab, "ann", &["clone", "--quiet", "--depth=1", &from, "../shallow"]);
+    // Its only commit is in origin/main.
+    runs(&lab, "shallow");
+    guard_config(&lab, "guard_base = upstream/main\n");
+    refuses(&lab, "shallow", "git fetch --unshallow");
+    let head = by(&lab, "ann", &["rev-parse", "HEAD"]);
+    guard_config(&lab, &format!("guard_allow = {head}\n"));
+    runs(&lab, "shallow");
+}
+
+#[test]
+fn a_commit_that_the_owner_has_read_may_run() {
+    let lab = guard_lab("guard-allow");
+    let base = "guard_base = origin/main\n";
+    let first = change(&lab, "out", "two");
+    let read = change(&lab, "out", "three");
+    guard_config(&lab, &format!("{base}guard_allow = {read} # read\n"));
+    runs(&lab, "repo");
+    change(&lab, "ann", "four");
+    runs(&lab, "repo");
+    // Not what comes later, and not a state from before that nobody has read.
+    let later = change(&lab, "out", "five");
+    refuses(&lab, "repo", &later);
+    by(&lab, "ann", &["checkout", "--quiet", &first]);
+    refuses(&lab, "repo", &first);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_repository_and_the_environment_cannot_mislead_the_guard() {
+    let lab = guard_lab("guard-tricks");
+    by(&lab, "ann", &["clone", "--quiet", ".", "../other"]);
+    let id = change(&lab, "out", "two");
+    let spy = lab.script("spy", &format!("#!/bin/sh\necho \"$0 $*\" >>'{}'\n", lab.dir.join("spied").display()));
+    for (name, value) in [
+        ("core.fsmonitor", &*spy),
+        ("core.hooksPath", &lab.dir.display().to_string()),
+        ("core.pager", &spy),
+        ("pager.rev-list", "true"),
+        ("diff.external", &spy),
+        ("gpg.program", &spy),
+        ("log.showSignature", "true"),
+        ("alias.rev-list", &format!("!{spy}")),
+        ("alias.rev-parse", &format!("!{spy}")),
+    ] {
+        by(&lab, "ann", &["config", name, value]);
+    }
+    refuses(&lab, "repo", &id);
+    assert!(!lab.has("spied"), "{}", lab.read("spied"));
+    // A local change of the history.
+    let mine = by(&lab, "ann", &["commit-tree", "HEAD^{tree}", "-p", "origin/main", "-m", "mine"]);
+    by(&lab, "ann", &["update-ref", &format!("refs/replace/{id}"), &mine]);
+    refuses(&lab, "repo", &id);
+    let other = lab.dir.join("other/.git").display().to_string();
+    let lab = lab
+        .set("GIT_DIR", other)
+        .set("GIT_PAGER", &spy)
+        .set("GIT_EXTERNAL_DIFF", &spy)
+        .set("GIT_CONFIG_COUNT", 1)
+        .set("GIT_CONFIG_KEY_0", "core.bare")
+        .set("GIT_CONFIG_VALUE_0", "nonsense")
+        .set("BUILDQ_GUARD_TRUSTED", "off");
+    refuses(&lab, "repo", &id);
+    assert!(!lab.has("spied"), "{}", lab.read("spied"));
+}
+
+#[test]
+fn the_guard_looks_at_the_folder_that_the_command_names() {
+    let lab = guard_lab("guard-cd");
+    by(&lab, "ann", &["worktree", "add", "--quiet", "--detach", "../theirs"]);
+    by(&lab, "ann", &["checkout", "--quiet", "-b", "work"]);
+    let id = change(&lab, "out", "two");
+    by(&lab, "ann", &["checkout", "--quiet", "main"]);
+    runs(&lab, "repo");
+    let mut there = Command::new("git");
+    let there = there.args(["checkout", "--quiet", "work"]).current_dir(lab.dir.join("theirs"));
+    assert!(there.status().unwrap().success());
+    let (code, err) = guarded(&lab, "repo", &["sh", "-c", "cd ../theirs && exit 7"]);
+    assert!(code == Some(122) && err.contains(&id), "{err}");
+    assert!(err.contains("theirs && buildq --box ") && err.contains(" sh -c 'exit 7'"), "{err}");
+    let (code, err) = guarded(&lab, "repo", &["git", "-C", "../theirs", "status"]);
+    assert!(code == Some(122) && err.contains(&id), "{err}");
+    assert_eq!(guarded(&lab, "repo", &["sh", "-c", "cd ../nowhere; exit 7"]).0, Some(7));
+    // README.md says that this one is not seen. A buildq inside sees it.
+    assert_eq!(guarded(&lab, "repo", &["sh", "-c", "x=../theirs; cd $x && exit 7"]).0, Some(7));
+    let me = env!("CARGO_BIN_EXE_buildq").replace('\\', "/");
+    let inner = format!("x=../theirs; cd $x && '{me}' true");
+    assert_eq!(guarded(&lab, "repo", &["sh", "-c", &inner]).0, Some(122));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_guard_lets_a_box_through() {
+    let lab = box_lab("guard-box");
+    guard_config(&lab, "");
+    refuses(&lab, "repo", "guard_base names no trusted branch");
+    let (code, err) = guarded(&lab, "repo", &["--box", "HEAD", "sh", "-c", "exit 7"]);
+    assert_eq!(code, Some(7), "{err}");
+}
+
 #[test]
 fn set_keeps_the_file_the_link_and_the_changes_of_others() {
     let lab = Lab::new("set");
