@@ -46,7 +46,7 @@ pub fn now_ms() -> u64 {
 }
 
 /// Bytes that a normal user can still write on the disk of `p`.
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "cluster"))]
 pub fn disk_free(p: &Path) -> Option<u64> {
     let c = c_path(p).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -467,6 +467,84 @@ pub fn end_with_terminal() -> io::Result<()> {
         std::process::exit(128 + libc::SIGHUP);
     };
     std::thread::Builder::new().name("hangup".into()).spawn(gone).map(drop)
+}
+
+// ---- for the cluster ---------------------------------------------------------
+
+/// Characters that a file name from another machine must not have here.
+#[cfg(feature = "cluster")]
+pub const ODD_IN_NAMES: &[char] = &[];
+
+/// The name of this machine in its network.
+#[cfg(feature = "cluster")]
+pub fn host_name() -> Option<String> {
+    let mut name = [0u8; 256];
+    check(unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) }).ok()?;
+    let end = name.iter().position(|b| *b == 0)?;
+    String::from_utf8(name.get(..end)?.to_vec()).ok().filter(|n| !n.is_empty())
+}
+
+/// Can only the owner read this file? A secret that others can read is none.
+#[cfg(feature = "cluster")]
+pub fn only_owner_reads(p: &Path) -> io::Result<bool> {
+    let m = std::fs::metadata(p)?;
+    Ok(m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::getuid() })
+}
+
+#[cfg(feature = "cluster")]
+pub fn is_executable(m: &std::fs::Metadata) -> bool {
+    m.mode() & 0o111 != 0
+}
+
+/// A file from another machine is for its owner here, whatever it was there.
+#[cfg(feature = "cluster")]
+pub fn set_executable(p: &Path, on: bool) -> io::Result<()> {
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(if on { 0o755 } else { 0o644 }))
+}
+
+#[cfg(feature = "cluster")]
+pub fn make_link(to: &Path, at: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(to, at)
+}
+
+/// A UDP socket on this port that other programs of this machine can share, so
+/// that each of them hears a broadcast.
+#[cfg(feature = "cluster")]
+pub fn udp_shared(port: u16) -> io::Result<std::net::UdpSocket> {
+    let fd = check(unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) })?;
+    // From here on the socket closes itself, also on an error.
+    let socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+    check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    let on: libc::c_int = 1;
+    let size = |n: usize| n as libc::socklen_t;
+    for option in os::SHARE_A_PORT {
+        let value = (&raw const on).cast();
+        check(unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, *option, value, size(size_of::<libc::c_int>())) })?;
+    }
+    let mut any: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    any.sin_family = libc::AF_INET as _;
+    any.sin_port = port.to_be();
+    check(unsafe { libc::bind(fd, (&raw const any).cast(), size(size_of::<libc::sockaddr_in>())) })?;
+    Ok(socket)
+}
+
+/// Give a signal to a process. False: this system cannot, so end the process.
+#[cfg(feature = "cluster")]
+pub fn pass_signal(pid: u32, number: i32) -> bool {
+    match i32::try_from(pid) {
+        Ok(pid) if (1..os::SIGNALS).contains(&number) => {
+            kill(pid, number);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// How a process ended, as a shell shows it.
+#[cfg(feature = "cluster")]
+pub fn code_of(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(FAILED)
 }
 
 // ---- processes -------------------------------------------------------------

@@ -107,7 +107,7 @@ it closes the connection.
 
 | Need | What happens |
 |---|---|
-| Source tree | All files that git does not ignore, with changes that are not committed, new files, links and the executable bit; deleted files go away there too. Without git: all files but `.git` and `target`. Compared by SHA-256, only what differs is sent. `.git` is not sent; the helper makes an empty repository so that tools can ask what is ignored. A build that reads the history must stay at home. |
+| Source tree | The worktree of git around the folder of the caller: all files that git does not ignore, with changes that are not committed, new files, links and the executable bit; deleted files go away there too. Without git: the folder of the caller itself, with all files but `.git` and `target`. Compared by SHA-256, only what differs is sent. `.git` is not sent; the helper makes an empty repository so that tools can ask what is ignored. A build that reads the history must stay at home. |
 | Submodules | Their files are sent as a part of the tree. |
 | Paths | The tree has a fixed folder on the helper for each machine and folder of the caller. It is another absolute path than at home: paths that are compiled in are right for tests that run there, but a binary that comes back has the paths of the helper. |
 | Target folder | `CARGO_TARGET_DIR` is a folder beside the copy and stays warm for the next build of that worktree. A compile cache (sccache) on the helper gets hits for the same reason. |

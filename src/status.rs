@@ -103,12 +103,16 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
         );
     }
     let free = now.free.map_or("unknown".into(), gib);
+    #[cfg(feature = "cluster")]
+    let machines: String = crate::cluster::lines(cfg).iter().map(|l| format!("{l}\n")).collect();
+    #[cfg(not(feature = "cluster"))]
+    let machines = "";
     format!(
         "{notes}threads  {} of {} in use, at most {} for one build while others run or wait\n\
          memory   {free} available, a new build needs {}\npressure {pressure}\nheat     {heat}\n\
          load     {load}\n\
          idle     {idle}\n\
-         running  {runs} of at most {}\n{run_lines}waiting  {waits}\n{wait_lines}",
+         running  {runs} of at most {}\n{run_lines}waiting  {waits}\n{wait_lines}{machines}",
         now.threads,
         cfg.threads,
         cfg.per_run,

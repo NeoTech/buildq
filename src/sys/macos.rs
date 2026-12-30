@@ -118,6 +118,10 @@ pub fn load() -> Option<[f64; 3]> {
     (n == 3).then_some(l)
 }
 
+/// Several sockets of one machine get the same port, and each hears a broadcast.
+#[cfg(feature = "cluster")]
+pub(super) const SHARE_A_PORT: &[libc::c_int] = &[libc::SO_REUSEADDR, libc::SO_REUSEPORT];
+
 /// macOS has no such folder.
 pub(super) fn run_folder() -> Option<PathBuf> {
     None

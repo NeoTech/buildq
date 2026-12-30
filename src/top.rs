@@ -72,6 +72,8 @@ struct View {
     disk_bars: VecDeque<u64>,
     /// Title and lines of the box for `top_command`.
     extra: Option<(String, Vec<String>)>,
+    /// The other machines of the cluster. Empty: no box.
+    machines: Vec<String>,
     home: String,
     live: bool,
 }
@@ -290,9 +292,9 @@ impl View {
         self.extra.as_ref().map_or(0, |(_, l)| l.len().max(1))
     }
 
-    /// Heights of: header, charts, running, waiting, extra, finished, footer.
-    /// 0 means that there is no room.
-    fn heights(&self, height: usize) -> [usize; 7] {
+    /// Heights of: header, charts, running, waiting, machines, extra, finished,
+    /// footer. 0 means that there is no room.
+    fn heights(&self, height: usize) -> [usize; 8] {
         let (runs, waits) = (self.running().len(), self.waiting().len());
         let mut left = height;
         let mut take = |min: usize, want: usize| {
@@ -312,6 +314,7 @@ impl View {
         // First a little for each important box, then what it wants.
         let mut run = take(one, one);
         let mut wait = if waits > 0 { take(one, one) } else { 0 };
+        let mut machines = if self.machines.is_empty() { 0 } else { take(one, one) };
         let mut extra = if self.extra.is_some() { take(one, one) } else { 0 };
         let grow = |now: &mut usize, want: usize, take: &mut dyn FnMut(usize, usize) -> usize| {
             if *now > 0 {
@@ -320,6 +323,7 @@ impl View {
         };
         grow(&mut run, if runs > 0 { runs + 1 + edge } else { one }, &mut take);
         grow(&mut wait, waits + edge, &mut take);
+        grow(&mut machines, self.machines.len() + edge, &mut take);
         grow(&mut extra, self.extra_lines() + edge, &mut take);
         let mut finished = take(one, edge + 3);
         let mut charts = if self.live { take(edge + 2, edge + 4) } else { 0 };
@@ -331,20 +335,25 @@ impl View {
         // On a screen the rest goes to the last box, so that the footer is below.
         let rest = if self.live { height } else { self.finished.len() + edge };
         grow(&mut finished, rest, &mut take);
-        [header, charts, run, wait, extra, finished, footer]
+        [header, charts, run, wait, machines, extra, finished, footer]
     }
 
     fn draw(&self, f: &mut Frame) {
         let area = f.area();
         let heights = self.heights(usize::from(area.height));
-        let areas: [Rect; 7] = Layout::vertical(heights.map(|h| Constraint::Length(h as u16))).areas(area);
+        let areas: [Rect; 8] = Layout::vertical(heights.map(|h| Constraint::Length(h as u16))).areas(area);
         let low = usize::from(area.height) < LOW;
-        let [header, charts, running, waiting, extra, finished, footer] = areas;
+        let [header, charts, running, waiting, machines, extra, finished, footer] = areas;
         let lines = Paragraph::new(self.header());
         f.render_widget(if header.height >= 5 { lines.block(Block::bordered()) } else { lines }, header);
         self.draw_charts(f, charts, low);
         self.draw_running(f, running, low);
         self.draw_waiting(f, waiting, low);
+        if let Some((first, rest)) = self.machines.split_first() {
+            let title = format!(" {} ", first.trim_start_matches("cluster").trim());
+            let lines = rest.iter().map(|l| l.trim_start().to_string()).collect();
+            self.draw_lines(f, machines, low, title, lines, "no other machine found");
+        }
         if let Some((title, lines)) = &self.extra {
             let lines = lines.iter().map(|l| tilde(l, &self.home)).collect();
             self.draw_lines(f, extra, low, format!(" {title} "), lines, "no lines");
@@ -613,6 +622,10 @@ impl Collector {
         }
         v.disk_unknown = !sys::MEASURES_DISK && v.now.pressure.first().is_none_or(Option::is_none);
         v.disk_free = sys::disk_free(&self.folder);
+        #[cfg(feature = "cluster")]
+        {
+            v.machines = crate::cluster::lines(cfg);
+        }
 
         // Which steps run: the costly part, so not each time.
         let pids: Vec<i32> = v.now.builds.iter().map(|b| b.pid).collect();
@@ -784,7 +797,7 @@ pub fn once(cfg: &Config, error: Option<&str>) -> Result<String, String> {
         tty.then(ratatui::crossterm::terminal::size)?.ok().map(|(w, _)| w)
     });
     let v = &c.view;
-    let lines = v.now.builds.len() + v.extra_lines() + v.finished.len().min(10) + 30;
+    let lines = v.now.builds.len() + v.machines.len() + v.extra_lines() + v.finished.len().min(10) + 30;
     let height = v.heights(lines).iter().sum::<usize>();
     let text = plain(v, width.unwrap_or(120).clamp(40, 500), height.clamp(LOW, 500) as u16)?;
     Ok(text.trim_end().to_string() + "\n")

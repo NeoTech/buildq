@@ -117,7 +117,7 @@ fn quiet(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// A name for a folder that people can read, and that is a different one for each key.
-fn folder_name(key: &str) -> String {
+pub fn folder_name(key: &str) -> String {
     let plain: String =
         key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>();
     let end = plain.get(plain.len().saturating_sub(40)..).unwrap_or_default().trim_start_matches(['_', '-']);

@@ -178,26 +178,37 @@ impl Shared {
         Ok(None)
     }
 
-    /// Get in line. None when all places of the table are taken.
-    pub fn join(&self, _held: &Guard, first: bool, key: u64) -> io::Result<Option<(usize, Record)>> {
+    /// Get in line. None when all places of the table are taken. `again` is the
+    /// record of a build that was in line before and comes back: it has its old
+    /// place in the order, and it has waited since then.
+    pub fn join(
+        &self,
+        _held: &Guard,
+        first: bool,
+        key: u64,
+        again: Option<&Record>,
+    ) -> io::Result<Option<(usize, Record)>> {
         for slot in 0..SLOTS {
             if !sys::try_lock(&self.file, SLOT_LOCKS + slot as i64)? {
                 continue;
             }
             let mut b = [0u8; 8];
             // A new file is shorter than this: then the number is 0.
-            let seq = match sys::read_at(&self.file, &mut b, SEQ_AT) {
+            let next = match sys::read_at(&self.file, &mut b, SEQ_AT) {
                 Ok(8) => u64::from_le_bytes(b),
                 _ => 0,
             };
-            sys::write_all_at(&self.file, &seq.wrapping_add(1).to_le_bytes(), SEQ_AT)?;
+            let seq = again.map_or(next, |r| r.seq);
+            if again.is_none() {
+                sys::write_all_at(&self.file, &next.wrapping_add(1).to_le_bytes(), SEQ_AT)?;
+            }
             let rec = Record {
                 phase: Phase::Waiting,
                 first,
                 key,
                 seq,
                 pid: std::process::id() as i32,
-                since: sys::now_ms(),
+                since: again.map_or_else(sys::now_ms, |r| r.since),
                 ..Record::default()
             };
             self.write(slot, &rec)?;
@@ -212,11 +223,14 @@ impl Shared {
         sys::write_all_at(&self.file, &r.encode(), TABLE_AT + (slot * REC) as u64)
     }
 
-    /// Free the place before our process ends.
+    /// Free the place before our process ends, or before the build goes to another
+    /// machine.
     pub fn leave(&self, slot: usize) {
         let _ = self.write(slot, &Record::default());
         sys::remove_job_server(&self.dir, slot);
         let _ = std::fs::remove_file(self.command_path(slot));
+        // Last: the next owner of this place must not lose its files to the lines above.
+        let _ = sys::unlock(&self.file, SLOT_LOCKS + slot as i64);
     }
 
     /// The records of all living builds except our own.
@@ -419,6 +433,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(total(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A build that comes back from another machine takes the number that it had.
+    /// Nobody else has it: the counter only grows, and the build left its record.
+    #[test]
+    fn a_build_that_comes_back_has_its_old_place() {
+        let dir = std::env::temp_dir().join(format!("buildq-again-{}", std::process::id()));
+        let (a, b) = (Shared::open(&dir).unwrap(), Shared::open(&dir).unwrap());
+        let join =
+            |s: &Shared, again: Option<&Record>| s.join(&s.lock().unwrap().unwrap(), false, 0, again).unwrap().unwrap();
+        let (slot_a, first) = join(&a, None);
+        let (_, second) = join(&b, None);
+        assert_eq!((first.seq, second.seq), (0, 1));
+        a.leave(slot_a);
+        assert_eq!(blocked_by_order(&second, &b.others(None), &|_| false), None);
+        let before = Record { since: first.since.saturating_sub(5000), ..first };
+        let (slot_a, back) = join(&a, Some(&before));
+        assert_eq!((back.seq, back.since), (0, before.since), "its place, and the time that it has waited");
+        // The one that arrived later is behind it again, and the next number is not used twice.
+        assert_eq!(blocked_by_order(&second, &b.others(None), &|_| false), Some(Blocked::Behind(slot_a, 1)));
+        a.leave(slot_a);
+        assert_eq!(join(&a, None).1.seq, 2);
+        drop((a, b));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
