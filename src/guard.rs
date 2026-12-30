@@ -142,17 +142,17 @@ fn look(guard: &Guard, folder: &Path) -> Result<(), Refused> {
     };
     let cuts: HashSet<&str> = cuts.split_whitespace().collect();
 
-    let base = Base::find(guard, &git).map_err(&refuse)?;
+    let base = Base::find(guard, &git).map_err(refuse)?;
     let mut ask = vec!["rev-list", "--topo-order", "--encoding=UTF-8", "--format=%P%x00%an%x00%ae%x00%cn%x00%ce"];
     ask.extend(tips.iter().map(String::as_str));
     ask.push("--not");
     ask.extend(base.found.iter().map(|(_, id)| id.as_str()));
     ask.push("--");
-    let out = git.run(&ask).map_err(&refuse)?;
+    let out = git.run(&ask).map_err(refuse)?;
     if !out.status.success() {
         return Err(refuse(out.failed("rev-list")));
     }
-    let seen = outside(guard, &out.text, &cuts).map_err(&refuse)?;
+    let seen = outside(guard, &out.text, &cuts).map_err(refuse)?;
     let why = match (&seen.first, &seen.cut) {
         (Some(c), _) => {
             let more = match seen.count {
