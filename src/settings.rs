@@ -77,8 +77,9 @@ pub struct Setting {
 
 const NOW: &str = "running builds, in about 3 s";
 const NEXT: &str = "builds that start later";
+const WAITING: &str = "waiting builds, in about 3 s";
 
-pub const SETTINGS: [Setting; 13] = [
+pub const SETTINGS: [Setting; 14] = [
     Setting { name: "threads", when: NOW, step: 1 },
     Setting { name: "max_threads_per_run", when: NOW, step: 1 },
     Setting { name: "disk_pressure_high", when: NOW, step: 5 },
@@ -92,6 +93,7 @@ pub const SETTINGS: [Setting; 13] = [
     Setting { name: "max_load", when: NEXT, step: 1 },
     Setting { name: "processors_per_run", when: NEXT, step: 1 },
     Setting { name: "min_free_processors", when: NEXT, step: 1 },
+    Setting { name: "first_after", when: WAITING, step: 5 },
 ];
 
 /// The value now, written as in the file.
@@ -115,6 +117,7 @@ pub fn value(cfg: &Config, name: &str) -> String {
         },
         "max_load" => mark(cfg.max_load),
         "min_free_processors" => cfg.min_free_processors.map_or("off".into(), |n| n.to_string()),
+        "first_after" => mark(cfg.first_after),
         "processors_per_run" => cfg.processors_per_run.map_or("off".into(), |n| n.to_string()),
         "paused" => if cfg.paused { "on" } else { "off" }.into(),
         _ => String::new(),
@@ -146,7 +149,7 @@ pub fn list(cfg: &Config, error: Option<&str>) -> String {
     for n in &cfg.notes {
         out += &format!("note: {n}\n");
     }
-    let names = SETTINGS.iter().map(|s| (s.name, s.when)).chain([("paused", "waiting builds, in about 3 s")]);
+    let names = SETTINGS.iter().map(|s| (s.name, s.when)).chain([("paused", WAITING)]);
     for (name, when) in names {
         let when = sys::no_effect(name).map_or(format!("for {when}"), |why| format!("no effect: {why}"));
         out += &format!("{name:<22} {:<8} {:<34} {when}\n", value(cfg, name), source(cfg, name));
@@ -383,6 +386,8 @@ mod tests {
             "processors_per_run = 8",
             "min_free_processors = off",
             "min_free_processors = 8",
+            "first_after = off",
+            "first_after = 30",
             "unknown = 1",
         ] {
             assert_eq!(ok(good), Ok(()), "{good}");
@@ -404,6 +409,7 @@ mod tests {
             ("max_load = 0", "load average"),
             ("processors_per_run = 0", "processors_per_run"),
             ("min_free_processors = 0", "min_free_processors"),
+            ("first_after = 0", "minutes"),
             ("paused = maybe", "on"),
         ] {
             let e = ok(bad).unwrap_err();

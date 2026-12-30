@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2
+
+- `first_after`: a build that waited 60 minutes counts as one with `--first`, so newer
+  builds with `--first` cannot hold it up for ever. Another time, or `off`, in the
+  config file or with `buildq set`.
+
 ## 0.5.1
 
 - The guard on Windows: the call in its message has the folder in a form that a shell

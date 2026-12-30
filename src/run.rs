@@ -180,6 +180,9 @@ fn wait_for_turn(
                 let now = sys::now_ms();
                 let young = running.iter().filter(|(_, r)| is_young(now.saturating_sub(r.since))).count();
                 let need = cfg.min_free.saturating_mul(1 + young as u64);
+                if cfg.first_after.is_some_and(|m| now.saturating_sub(pool.record().since) as f64 >= m * 60_000.0) {
+                    pool.set_first();
+                }
                 let order = blocked_by_order(pool.record(), &others, &sys::is_stopped);
                 // One build always runs, or nothing would ever go on.
                 let hot = pool.too_hot().filter(|_| !running.is_empty());
