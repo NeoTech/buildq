@@ -65,8 +65,9 @@ Or build it, with Rust 1.88 or later (on a Mac with Intel this is the only way):
 
     cargo install --locked --git https://github.com/NeoTech/buildq
 
-The live view needs the crate `ratatui`, and `self-update` the crate `sha2`. Without
-them, buildq needs only `libc`, or `windows-sys` on Windows:
+The live view needs the crate `ratatui`, `self-update` the crate `sha2`, and the
+cluster the crates `snow` and `sha2`. Without them, buildq needs only `libc`, or
+`windows-sys` on Windows:
 
     cargo install --locked --git https://github.com/NeoTech/buildq --no-default-features
 
@@ -81,6 +82,7 @@ Put `buildq` before each build, in every terminal:
     buildq --status                  what runs, what waits, what is free
     buildq top                       watch it live
     buildq set threads 12            change a setting, also for running builds
+    buildq --anywhere cargo test     run it on another machine when this one is full
 
 - If a build must wait, buildq says why, again each minute.
 - The exit code, the input, the output and signals such as Ctrl-C are those of
@@ -243,6 +245,147 @@ into a commit. The box is the protection; the guard only reminds you of it.
 - Whose repository `origin` is. In a clone of a stranger's fork, `origin/main` is the
   branch of that stranger.
 - Builds that somebody starts without buildq, or with another file in `BUILDQ_CONFIG`.
+
+## Extra machines
+
+When this machine is full, a build can run on another one in the same network. Each
+machine keeps its own queue and limits; a machine that helps runs the build as an
+ordinary `buildq COMMAND` in a copy of your files. There is no master, and nothing to
+install but buildq. It is off until you make a cluster.
+
+**1. On the machine where you work:**
+
+    buildq cluster new
+    buildq cluster serve
+
+`new` prints a code, such as `bq1-abcde-fghij-...`. It is the secret of the cluster.
+`serve` runs until you stop it: it finds the other machines.
+
+**2. On each extra machine**, with the same version of buildq and the tools that your
+builds need (for Rust: the same `cargo --version`):
+
+    buildq cluster join
+    buildq cluster serve
+
+`join` asks for the code. That is all: the machines find each other.
+`buildq cluster` on any of them shows who is there:
+
+    cluster  helps as `desk` on port 47110, guests 0 of at most 4, 2 other machines
+      office-1         linux/x86_64    threads 0/12  runs 0/3  waiting 0  guests 0/3  free 14 GiB  0.6.0
+      office-2         linux/x86_64    threads 3/12  runs 1/3  waiting 0  guests 1/3  free 9 GiB  0.6.0
+
+**3. Let a build go:**
+
+    buildq --anywhere cargo test
+    buildq --anywhere --result target/release/app cargo build --release
+
+The build starts here if there is room. If it has to wait, it asks the others, and the
+first machine with a free place gets the files and runs it. You see its output as it
+comes, and its exit code. Ctrl-C ends it there. A build without `--anywhere` never
+leaves your machine.
+
+To start `serve` with the system, `buildq cluster service` shows what it would do (a
+user unit of systemd, an agent of launchd, or a task of Windows), and
+`buildq cluster service --install` does it.
+
+**What goes to the other machine**
+
+- **The files:** everything in your worktree that git does not ignore, as it is now:
+  also changes that are not committed. Only files that differ from the last time are
+  sent. `.git` is not sent, so a build that reads the history must stay at home.
+  In a folder that is in no repository, the folder in which you start the build is
+  sent, without `target`.
+- **The command, and a few variables:** `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUST_BACKTRACE`,
+  `CARGO_TERM_COLOR`, `CARGO_INCREMENTAL`, `CARGO_NET_OFFLINE`, and what you name.
+  Never the others: your logins stay with you.
+- **Not** files outside the worktree, not your input, and no terminal: programs there
+  see a pipe, so set `CARGO_TERM_COLOR=always` if you want colours.
+
+**What comes back:** the output, the exit code, and the files that you name with
+`--result PATH` (a file or a folder; `target/...` is the target folder of cargo, which
+is another folder on the helper). They come after the end of the build, also when it
+failed. A binary from there has the paths of the helper in its debug information.
+
+**What a project can say.** A file `.buildq` in the root of the worktree:
+
+    anywhere = cargo test, cargo clippy     # these may go without --anywhere
+    results = target/nextest/junit.xml      # always bring this back
+    needs = protoc, cc                      # more tools that must be the same there
+    labels = gtk                            # only to a helper with this label
+    env = MY_FEATURE_FLAG                   # one more variable that may travel
+    memory = 8G                             # only to a helper with this much free
+    systems = linux/x86_64, linux/aarch64   # default: only the system of the caller
+
+`anywhere` compares the first words of the command; `all` lets every command go.
+
+**Which machine fits.** The same system and processor kind as yours (a Linux build
+never lands on a Mac unless `systems` says so), all `labels`, and the same first line of
+`TOOL --version` for the program of the command, for `rustc` with cargo, and for each
+of `needs`. A helper that does not fit says why, and the build asks the next one. What
+buildq cannot see, you say with a label: `cluster_labels = gtk, gpu` on the helper.
+
+**Your own work goes first.** A helper takes a build of another machine only while none
+of its own builds waits, a place below `max_runs` is free and it is not paused. Then
+the guest is a build like the others there, with all limits of that machine.
+
+**When something breaks**
+
+| What | Then |
+|---|---|
+| The helper or the network goes away | The build goes back into your queue, at its old place, and **runs again from the start**, here or on a third machine. A line says so. Output of the first run stays on your screen. |
+| Your buildq is killed, or your machine goes away | The helper ends the build, at the latest after 20 s of silence. |
+| The helper has another version of a tool, or no room | It says no, and the build asks the next machine or waits here. |
+| Two versions of buildq with different protocols | Each says which one is older. The build stays here. |
+
+So use `--anywhere` for commands that are safe to run twice: builds and tests whose
+results are their output, their exit code and files. Not for a command that publishes
+or deploys.
+
+**Trust: read this once.**
+
+- The code from `new` is a password. **Who has it can run any command, as you, on every
+  machine that serves the cluster**, and can read the files that builds send. It is in
+  the file `cluster-secret` beside the config file, readable only by you.
+  `buildq cluster code` shows it again. It is never in a log or in the status.
+- Without it, a machine in your network learns only that a buildq listens. Each
+  connection is encrypted, and both sides prove that they know the secret (the Noise
+  protocol, see [CLUSTER.md](CLUSTER.md)).
+- To throw a machine out, change the secret: `buildq cluster leave` and `new` on one
+  machine, `leave` and `join` on the others.
+- A helper runs the builds with the rights of the user that started `serve`. On a
+  machine with data of its own, make a user only for it.
+- Code that you do not trust is never sent: the guard looks before, and a build with
+  `--box` stays here.
+
+**Settings**, in the config file of each machine:
+
+| Name | Default | Meaning |
+|---|---|---|
+| `cluster_guests` | `max_runs` | most builds of other machines here at once; `0`: this machine only sends |
+| `cluster_labels` | empty | what this machine has that a project can ask for |
+| `cluster_name` | the host name | how the others call this machine |
+| `cluster_peers` | empty | machines to ask directly, as `192.168.1.20` or `name:port`, for networks in which they do not find each other (two subnets, a VPN) |
+| `cluster_port` | `47110` | the port: UDP for finding, TCP for the builds. If the TCP port is taken, `serve` uses a free one and tells the others |
+| `cluster_bind` | `0.0.0.0` | the address on which `serve` listens |
+| `cluster_broadcast` | `255.255.255.255` | where the announcements go |
+| `cluster_dir` | `~/.cache/buildq/cluster` | the copies of the trees of others, each with its target folder |
+| `cluster_keep_days` | `14` | a copy that nobody used for so long is removed |
+| `cluster_min_free_disk` | `10G` | no guest is taken with less free disk |
+| `cluster_env` | empty | more variables that may travel from this machine |
+
+Each has a variable too, such as `BUILDQ_CLUSTER_PORT`. `BUILDQ_ANYWHERE=off` keeps
+every build at home.
+
+- A firewall on a helper must let UDP and TCP port 47110 in from your network.
+- The first build of a worktree on a helper sends all files and compiles everything.
+  The copy and its target folder stay, so the next one is fast. For builds without
+  network (`CARGO_NET_OFFLINE`), run `cargo fetch` there once.
+- A machine with several network cards announces itself only where the system sends
+  a broadcast. Name the others in `cluster_peers`.
+- `buildq --status` and `buildq top` show the machines, and the builds of this machine
+  that are away.
+- On macOS and Windows the program is built with the cluster, but only its parts were
+  tested there, not a whole build from one machine to another. See "Not tested".
 
 ## The live view
 
@@ -517,6 +660,9 @@ the memory limit of a build do not count for compilers that sccache runs.
   brake can only hold back what comes after them. If that is too much for your
   disk or memory, set `threads` lower.
 - One pool for each user, not for the whole machine.
+- **The cluster moves whole builds, not single compile steps.** One build is never
+  faster than its one machine. A helper does not run a guest in a box, it has no copy of
+  `.git`, and it cannot know which system libraries a build needs: say that with labels.
 - The weight and the memory limit need systemd with a user session. Without it,
   buildq prints one line and runs the build without them.
 - **Your own containers.** With `--box`, buildq does this for you. If you start one
@@ -543,6 +689,13 @@ several large builds over hours.
 On Windows also: sccache, GNU make, the live view, Ctrl-C from a real keyboard, a
 real low memory, and several large builds over hours.
 The automatic tests use pools of at most 4 threads.
+The cluster: all its tests run several machines on one computer, over the loopback
+address. Not tested: two real computers, a real broadcast in a network, a firewall, a
+slow or lossy network, machines with different clocks, a helper with another system
+than the caller, more than three machines, a tree with submodules, and the services of
+launchd and of Windows. On macOS and Windows only the parts ran that need no second
+machine (the protocol, the transfer of files, the texts), and those only in the tests
+before a release.
 
 ## How it works, in short
 

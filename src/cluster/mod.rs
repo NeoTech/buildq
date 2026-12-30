@@ -8,6 +8,7 @@
 
 mod client;
 mod serve;
+mod service;
 mod sync;
 mod wire;
 
@@ -511,6 +512,7 @@ Several machines share the waiting builds (see README.md, \"Extra machines\").
   buildq cluster new       make a cluster on this machine and show its code
   buildq cluster join      put this machine into a cluster; asks for the code
   buildq cluster serve     help the others: take their builds while this machine has room
+  buildq cluster service   show how `serve` starts with the system; --install does it
   buildq cluster code      show the code again, for one more machine
   buildq cluster leave     forget the cluster
   buildq cluster           show the machines
@@ -581,6 +583,7 @@ pub fn command(cfg: &Config, words: &[String]) -> Result<Exit, String> {
             Ok(print("This machine is in no cluster any more. A running `buildq cluster serve` ends by itself.\n"))
         }
         ["serve"] => serve::serve(cfg),
+        ["service", rest @ ..] => service::command(cfg, rest).map(|text| print(&text)),
         [other, ..] => Err(format!("cluster: unknown word `{}`; try buildq cluster --help", clean(other))),
     }
 }
