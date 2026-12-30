@@ -193,6 +193,15 @@ impl<'a> Pool<'a> {
         }
     }
 
+    /// While in line: it waited long enough, so it goes before the ones with `--first`
+    /// that came later. The caller holds the mutex.
+    pub fn set_first(&mut self) {
+        if !self.record.first {
+            self.record.first = true;
+            let _ = self.shared.write(self.slot, &self.record);
+        }
+    }
+
     /// Start to run, with the first thread. False when no thread is free.
     /// The caller holds the mutex.
     pub fn start(&mut self) -> io::Result<bool> {
