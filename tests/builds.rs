@@ -1053,7 +1053,8 @@ fn ctrl_break_ends_the_build() {
         tell(&c);
         let begin = Instant::now();
         while c.0.try_wait().unwrap().is_none() {
-            if begin.elapsed() > Duration::from_secs(8) {
+            // Once: Windows refuses to end a program that ends already.
+            if begin.elapsed() > Duration::from_secs(8) && lost.last() != Some(&n) {
                 lost.push(n);
                 kill_hard(c.0.id());
             }
