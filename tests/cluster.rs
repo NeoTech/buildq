@@ -847,6 +847,53 @@ fn no_build_is_lost_when_a_helper_dies_in_the_middle() {
     }
 }
 
+// ---- the service --------------------------------------------------------------------------
+
+#[test]
+fn the_service_shows_what_it_does_and_then_does_only_that() {
+    let lab = Lab::new("service");
+    let m = lab.machine("m", "");
+    // A stand-in for systemctl: it writes down how it was called. The real one is not touched.
+    let (bin, home, calls) = (m.dir.join("bin"), m.dir.join("home"), m.dir.join("calls"));
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("systemctl"), format!("#!/bin/sh\necho \"$@\" >> {}\n", calls.display())).unwrap();
+    fs::set_permissions(bin.join("systemctl"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let m = m
+        .set("PATH", &path)
+        .set("HOME", home.to_str().unwrap())
+        .set("XDG_CONFIG_HOME", home.join("config").to_str().unwrap());
+    let unit = home.join("config/systemd/user/buildq-cluster.service");
+    // Only looking: the whole plan, and nothing happens.
+    let shown = m.text(&["cluster", "service"]);
+    assert!(
+        shown.contains(unit.to_str().unwrap())
+            && shown.contains("cluster serve")
+            && shown.contains("Nothing was changed"),
+        "{shown}"
+    );
+    assert!(!unit.exists() && !calls.exists());
+    // Not before the machine is in a cluster.
+    assert!(text(&m.run(&["cluster", "service", "--install"]).stderr).contains("in no cluster"));
+    assert!(m.run(&["cluster", "new"]).status.success());
+    m.text(&["cluster", "service", "--install"]);
+    let written = fs::read_to_string(&unit).unwrap();
+    assert!(shown.contains(written.lines().nth(5).unwrap()), "the file is the one that was shown: {written}");
+    assert!(written.contains(&format!("Environment=\"PATH={path}\"")), "{written}");
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "--user daemon-reload\n--user enable --now buildq-cluster.service\n"
+    );
+    m.text(&["cluster", "service", "--remove"]);
+    assert!(
+        !unit.exists()
+            && fs::read_to_string(&calls)
+                .unwrap()
+                .ends_with("--user disable --now buildq-cluster.service\n--user daemon-reload\n")
+    );
+    assert!(!m.run(&["cluster", "service", "--now"]).status.success());
+}
+
 // ---- off ---------------------------------------------------------------------------------
 
 /// Threads and sockets of a process.
