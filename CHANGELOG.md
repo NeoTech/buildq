@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- The guard on Windows: the call in its message has the folder in a form that a shell
+  understands. (0.5.0 was never published: this test failed on Windows.)
+
 ## 0.5.0
 
 - A guard: code with commits of people that you do not trust runs only with `--box`.

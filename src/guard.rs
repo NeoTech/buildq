@@ -63,7 +63,7 @@ impl From<String> for Refused {
 
 impl Refused {
     fn text(&self, folder: &Path, asked: &Asked, command: &[OsString], cd: bool) -> String {
-        let folder = folder.display().to_string();
+        let folder = plain(&folder.display().to_string());
         let mut call = if cd { format!("cd {} && ", quoted(&folder)) } else { String::new() };
         call += "buildq --box ";
         call += self.commit.as_deref().map_or("COMMIT", |c| c.get(..12).unwrap_or(c));
@@ -86,6 +86,14 @@ impl Refused {
             self.why,
             clean(&folder)
         )
+    }
+}
+
+/// The path as people write it: Windows puts `\\?\` before a full path, and no shell goes there.
+fn plain(path: &str) -> String {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        _ => path.into(),
     }
 }
 
@@ -480,6 +488,14 @@ mod tests {
 
     fn guard(trusted: &[&str], allow: &[String]) -> Guard {
         Guard { trusted: trusted.iter().map(|t| t.to_string()).collect(), base: Vec::new(), allow: allow.to_vec() }
+    }
+
+    #[test]
+    fn a_folder_is_named_as_a_shell_wants_it() {
+        assert_eq!(plain(r"\\?\D:\a\theirs"), r"D:\a\theirs");
+        // Without its prefix this one would be another place.
+        assert_eq!(plain(r"\\?\UNC\host\a"), r"\\?\UNC\host\a");
+        assert_eq!(plain("/home/me/theirs"), "/home/me/theirs");
     }
 
     #[test]

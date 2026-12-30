@@ -1754,7 +1754,9 @@ fn the_guard_looks_at_the_folder_that_the_command_names() {
     assert!(there.status().unwrap().success());
     let (code, err) = guarded(&lab, "repo", &["sh", "-c", "cd ../theirs && exit 7"]);
     assert!(code == Some(122) && err.contains(&id), "{err}");
-    assert!(err.contains("theirs && buildq --box ") && err.contains(" sh -c 'exit 7'"), "{err}");
+    // The path has quotes when it needs them, as on Windows.
+    assert!(err.replace("theirs' &&", "theirs &&").contains("theirs && buildq --box "), "{err}");
+    assert!(err.contains(" sh -c 'exit 7'") && !err.contains(r"\\?\"), "{err}");
     let (code, err) = guarded(&lab, "repo", &["git", "-C", "../theirs", "status"]);
     assert!(code == Some(122) && err.contains(&id), "{err}");
     assert_eq!(guarded(&lab, "repo", &["sh", "-c", "cd ../nowhere; exit 7"]).0, Some(7));
