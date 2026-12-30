@@ -547,6 +547,29 @@ fn first_come_first_served_but_first_goes_first() {
 }
 
 #[test]
+fn a_build_that_waited_long_enough_counts_as_first() {
+    // A bit more than one second.
+    let lab = Lab::new("first-after").set("BUILDQ_MAX_RUNS", 1).set("BUILDQ_FIRST_AFTER", 0.02);
+    let mut all = vec![lab.sh("until [ -e $DIR/go ]; do sleep 0.02; done")];
+    lab.until_status("running  1");
+    let add = |i: usize, first: &[&str], after: &str| {
+        let text = format!("echo {i} >>$DIR/order");
+        let mut c = lab.cmd(&[first, &["sh", "-c", &text]].concat());
+        let build = Kill(c.env("BUILDQ_FIRST_AFTER", after).spawn().unwrap());
+        lab.until_status(&format!("waiting  {}", i + 1));
+        build
+    };
+    all.push(add(0, &[], "0.02"));
+    all.push(add(1, &[], "off"));
+    all.push(add(2, &["--first"], "off"));
+    until("two that count as first", || lab.status().matches(" first ").count() == 2);
+    lab.touch("go");
+    all.iter_mut().for_each(ok);
+    // Without the time in line it would be 2, 0, 1.
+    assert_eq!(lab.read("order"), "0\n2\n1\n");
+}
+
+#[test]
 fn one_run_at_a_time_for_each_key() {
     let lab = Lab::new("key");
     let hold = "touch $DIR/a-up; until [ -e $DIR/go ]; do sleep 0.02; done; touch $DIR/a-end";

@@ -123,6 +123,7 @@ That is the case for which buildq was made.
   too, so make it long enough or let the build run in the background.
 - `buildq --status`, `buildq top --once` and `buildq set` print plain text and
   need no terminal. Keep `--first` for a person or for the one urgent build.
+  A build that waited an hour goes before newer ones with `--first` (`first_after`).
 - `buildq set paused on` lets no new build start, and `buildq set paused off`
   goes on.
 - All agents must run as the same user and see the same files. For agents in
@@ -306,6 +307,7 @@ the others.
 | `min_free_memory` | `BUILDQ_MIN_FREE_MEMORY` | `10%` | a new build starts only with this much free memory | set, builds that start later |
 | `max_load` | `BUILDQ_MAX_LOAD` | twice the number of processors | while a build runs, a new one starts only when the load average of the last minute is not above this; `off` for no limit. Not on Windows | set, builds that start later |
 | `min_free_processors` | `BUILDQ_MIN_FREE_PROCESSORS` | half of `max_threads_per_run` | while a build runs, a new one starts only when this many processors have nothing to do; `off` for no limit. Only on Linux | set, builds that start later |
+| `first_after` | `BUILDQ_FIRST_AFTER` | `60` | a build that waited this many minutes counts as one with `--first`; it came earlier, so it goes before those that came later. `off` for never | set, waiting builds |
 | `processors_per_run` | `BUILDQ_PROCESSORS_PER_RUN` | `off` | how many processors one build sees, also when it is alone. Only on Linux | set, builds that start later |
 | `paused` | `BUILDQ_PAUSED` | `off` | with `on`, no new build starts | set, waiting builds |
 | `scope` | `BUILDQ_SCOPE` | `on` | put each build in its own systemd scope, for the next four settings | builds that start later |

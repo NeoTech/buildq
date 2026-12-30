@@ -173,7 +173,11 @@ set them.
 
 The same file has a table of 256 records. A record counts only while its lock is
 held. Every decision is made under one more lock, the mutex. The order is:
-`--first` before the others, then by arrival. The head of the queue starts when
+`--first` before the others, then by arrival. After `first_after` a waiting build
+sets the mark of `--first` in its own record. Its number in the order of arrival is
+lower than those of the builds that came later, so it goes before them, and a stream of
+`--first` cannot hold it up for ever. Older versions read the same mark, so all agree
+on the order. The head of the queue starts when
 
 1. fewer than `max_runs` builds run,
 2. no drive is too hot, the brake is off, the load average is not above `max_load`

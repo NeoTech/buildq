@@ -34,6 +34,8 @@ pub struct Config {
     /// A second build starts only when this many processors have nothing to do.
     /// None: no limit.
     pub min_free_processors: Option<usize>,
+    /// After this many minutes in the queue a build counts as one with `--first`. None: never.
+    pub first_after: Option<f64>,
     /// How many processors one build sees. None: all of them.
     pub processors_per_run: Option<usize>,
     /// Put each build in its own systemd scope.
@@ -114,6 +116,7 @@ const KEYS: &[(&str, &str)] = &[
     ("min_free_memory", "BUILDQ_MIN_FREE_MEMORY"),
     ("max_load", "BUILDQ_MAX_LOAD"),
     ("min_free_processors", "BUILDQ_MIN_FREE_PROCESSORS"),
+    ("first_after", "BUILDQ_FIRST_AFTER"),
     ("processors_per_run", "BUILDQ_PROCESSORS_PER_RUN"),
     ("scope", "BUILDQ_SCOPE"),
     ("cpu_weight", "BUILDQ_CPU_WEIGHT"),
@@ -194,6 +197,8 @@ pub const TEMPERATURES: std::ops::RangeInclusive<f64> = 20.0..=110.0;
 
 /// What `max_load` may be.
 pub const LOADS: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
+/// Of `first_after`; the longest is a week.
+pub const MINUTES: std::ops::RangeInclusive<f64> = 0.01..=10080.0;
 
 /// High and low, for the pressure of the disk and of the memory, and for the
 /// temperature; None is `off`.
@@ -271,6 +276,7 @@ impl Config {
             // Up to here the work still goes on well; far above it, everything is slow.
             max_load: Some(machine.processors.max(1) as f64 * 2.0),
             min_free_processors: Some(0),
+            first_after: Some(60.0),
             processors_per_run: None,
             scope: true,
             cpu_weight: 50,
@@ -418,6 +424,7 @@ impl Config {
             "min_free_processors" => {
                 self.min_free_processors = if v == "off" { None } else { Some(number(v, 1, MAX_THREADS)?) }
             }
+            "first_after" => self.first_after = minutes(v)?,
             "processors_per_run" => {
                 self.processors_per_run = if v == "off" { None } else { Some(number(v, 1, MAX_THREADS)?) }
             }
@@ -530,6 +537,16 @@ fn load(v: &str) -> Result<Option<f64>, String> {
     }
 }
 
+fn minutes(v: &str) -> Result<Option<f64>, String> {
+    if v == "off" {
+        return Ok(None);
+    }
+    match v.parse::<f64>() {
+        Ok(m) if MINUTES.contains(&m) => Ok(Some(m)),
+        _ => Err(format!("`{v}` is not a number of minutes from {} to {}, or off", MINUTES.start(), MINUTES.end())),
+    }
+}
+
 fn switch(v: &str) -> Result<bool, String> {
     match v {
         "on" | "true" | "yes" | "1" => Ok(true),
@@ -588,6 +605,18 @@ mod tests {
         for bad in ["0", "0.9", "-3", "nan", "inf", "100001", "high"] {
             let e = cfg(&format!("max_load = {bad}"), &[]).unwrap_err();
             assert!(e.contains("max_load") && e.contains("load average"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_time_until_a_build_counts_as_first() {
+        let after = |text: &str| cfg(text, &[]).map(|c| c.first_after);
+        assert_eq!(after(""), Ok(Some(60.0)));
+        assert_eq!(after("first_after = 0.5"), Ok(Some(0.5)));
+        assert_eq!(after("first_after = off"), Ok(None));
+        for bad in ["0", "-1", "NaN", "inf", "10081", "1h"] {
+            let e = after(&format!("first_after = {bad}")).unwrap_err();
+            assert!(e.contains("first_after") && e.contains("minutes"), "{e}");
         }
     }
 
