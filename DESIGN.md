@@ -267,6 +267,29 @@ the signals and the exit code work as always. What is different:
   pipe belongs to this build alone, the processors of the container are fixed, and
   all threads come back when the build ends. So that can only change the speed.
 
+**The guard** (`src/guard.rs`) refuses a build without `--box` when the folder has
+commits of others. What was decided, and why:
+
+- It runs before the build has a place in the queue, and also for a buildq inside a
+  build, because the script may have changed the folder.
+- The repository is not trusted. Only `git rev-parse`, `for-each-ref` and `rev-list` are
+  used: they read no aliases and start no pager, hook, diff or signature program, as
+  `git log` can. All `GIT_*` variables are taken away, and local replacements of commits
+  do not count.
+- The commits are found with the ids of the trusted branches, not with their names, so a
+  tag of the same name cannot take their place.
+- `guard_allow` covers what is before a commit, but only on the way down from `HEAD`.
+  Who has read the last state of a branch has not read each state before it.
+- The three settings have no variable. A variable in the command is quickly typed, and an
+  agent repeats what worked once.
+- A name that begins with `guard` and is not known is a mistake, not a note: the guard
+  would be off and nobody would see it. For the same reason, `guard_base` without
+  `guard_trusted` is one.
+
+Time, the middle of 21 runs with git 2.55, in a repository with 20,000 commits and 300
+worktrees: 28 ms from the start of buildq to the refusal, of which 2 ms are the start of
+the program. Without a trusted branch, git reads all commits, and it takes 223 ms.
+
 ## 8. The live view
 
 `buildq top` and `--status` read the same data (`src/snapshot.rs`): the state

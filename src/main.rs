@@ -4,6 +4,7 @@
 mod boxed;
 mod brake;
 mod config;
+mod guard;
 mod idle;
 mod log;
 #[cfg(feature = "tui")]
@@ -45,6 +46,7 @@ mod cli {
 
     use crate::boxed::{self, Boxed};
     use crate::config::{environment, Config, Machine};
+    use crate::guard::{self, Asked};
     use crate::run::{self, Job};
     use crate::{settings, status, sys};
 
@@ -67,6 +69,9 @@ Run builds so that they share the processor and the memory.
   set           show the settings, or change one in the config file
   self-update   install the newest release; --check only looks for one
   --version     show the version
+
+With guard_trusted in the config file, code with commits of anybody else runs only
+with --box. Without it, buildq refuses the build and ends with exit code 122.
 
 Example: buildq cargo test
 To run a program with the name of one of these: buildq -- top
@@ -107,6 +112,13 @@ To run a program with the name of one of these: buildq -- top
             let cfg = Config::load(&environment, &machine)?;
             for n in &cfg.notes {
                 crate::say(n);
+            }
+            if commit.is_none() {
+                let asked = Asked { first, key: key.as_deref(), command: &command };
+                if let Err(e) = guard::check(&cfg, &asked) {
+                    crate::say(&e);
+                    return Ok(sys::Exit::with(guard::REFUSED));
+                }
             }
             let boxed = commit.map(|c| Boxed::new(&cfg, &c, clean, key.as_deref())).transpose()?;
             let key = key.or_else(|| boxed.as_ref().map(|b| b.key().to_string()));

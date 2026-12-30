@@ -92,6 +92,9 @@ pub fn text(cfg: &Config, error: Option<&str>) -> String {
     for n in &cfg.notes {
         let _ = writeln!(notes, "note     {n}");
     }
+    if cfg.guard.is_some() {
+        notes += "guard    on: code of people who are not in guard_trusted runs only with --box\n";
+    }
     let other = now.builds.iter().filter(|b| b.running && b.pool != 0 && b.pool != cfg.threads).count();
     if other > 0 {
         let _ = writeln!(

@@ -56,6 +56,8 @@ pub struct Config {
     pub box_program: String,
     /// More options for `docker run`, split at spaces.
     pub box_args: String,
+    /// None: code of everybody runs without a box.
+    pub guard: Option<Guard>,
     /// A shell command whose output `buildq top` shows.
     pub top_command: Option<String>,
     /// Show only the lines that begin with this.
@@ -74,7 +76,26 @@ pub struct Config {
     pub notes: Vec<String>,
 }
 
-/// Every setting: name in the config file, name in the environment.
+/// Whose code may run outside a box.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Guard {
+    /// Names, and addresses with an `@`.
+    pub trusted: Vec<String>,
+    /// Full names of branches whose commits are all trusted.
+    pub base: Vec<String>,
+    /// Commits that the owner has read, with all that is before them.
+    pub allow: Vec<String>,
+}
+
+/// Settings that no variable can change: a build must not switch off its guard
+/// on the way. A line adds to the lines before it.
+const GUARD_KEYS: [(&str, &str); 3] = [
+    ("guard_trusted", "BUILDQ_GUARD_TRUSTED"),
+    ("guard_base", "BUILDQ_GUARD_BASE"),
+    ("guard_allow", "BUILDQ_GUARD_ALLOW"),
+];
+
+/// Every other setting: name in the config file, name in the environment.
 const KEYS: &[(&str, &str)] = &[
     ("threads", "BUILDQ_THREADS"),
     ("max_threads_per_run", "BUILDQ_MAX_THREADS_PER_RUN"),
@@ -263,6 +284,7 @@ impl Config {
             box_dir: sys::cache_home(env, home).unwrap_or_default().join("buildq").join("box"),
             box_program: "docker".into(),
             box_args: String::new(),
+            guard: None,
             top_command: None,
             top_filter: String::new(),
             meminfo: None,
@@ -289,11 +311,22 @@ impl Config {
             .collect();
         let vars = vars.iter().map(|(at, (k, v))| (at.clone(), (*k, v.as_str()))).collect();
         let mut marks = Marks { pressure: [[Some(20.0), Some(5.0)]; 2], heat: [Some(75.0), Some(68.0)] };
+        for (key, var) in GUARD_KEYS {
+            if env(var).is_some() {
+                c.notes.push(format!("{var} does nothing: {key} counts only in the config file"));
+            }
+        }
+        let (mut guard, mut guard_off) = (Guard::default(), false);
         for source in [lines, vars] {
             // The names for both kinds of pressure first: the exact ones win.
             let (both, rest): (Vec<_>, Vec<_>) =
                 source.into_iter().partition(|(_, (k, _))| matches!(*k, "pressure_high" | "pressure_low"));
             for (at, (k, v)) in both.into_iter().chain(rest) {
+                if k.starts_with("guard") {
+                    // Also a wrong name: with only a note, the guard would be off.
+                    guard.add(k, v, &mut guard_off).map_err(|e| format!("{at}: {k}: {e}"))?;
+                    continue;
+                }
                 if !KEYS.iter().any(|(known, _)| *known == k) {
                     c.notes.push(format!("{at}: unknown setting `{}`", crate::snapshot::clean(k)));
                     continue;
@@ -322,6 +355,10 @@ impl Config {
             }
             _ => return Err("disk_temp_low must be a number; for no brake, set disk_temp_high to off".into()),
         };
+        if guard.trusted.is_empty() && !guard_off && guard != Guard::default() {
+            return Err("guard_base and guard_allow need guard_trusted: who is trusted?".into());
+        }
+        c.guard = (!guard_off && !guard.trusted.is_empty()).then_some(guard);
         c.written = [c.per_run, c.max_runs].map(|n| (n > 0).then_some(n));
         if c.per_run == 0 {
             // Three builds fill the pool, and one alone cannot flood the disk.
@@ -404,6 +441,53 @@ impl Config {
             _ => return Err(format!("unknown setting `{key}`")),
         }
         Ok(())
+    }
+}
+
+impl Guard {
+    fn add(&mut self, key: &str, v: &str, off: &mut bool) -> Result<(), String> {
+        let list = match key {
+            "guard_trusted" if v == "off" => {
+                *off = true;
+                return Ok(());
+            }
+            "guard_trusted" => &mut self.trusted,
+            "guard_base" => &mut self.base,
+            "guard_allow" => &mut self.allow,
+            _ => return Err(format!("unknown; the guard has {}", GUARD_KEYS.map(|(k, _)| k).join(", "))),
+        };
+        for word in v.split(',').map(str::trim) {
+            list.push(match key {
+                _ if word.is_empty() => return Err("an empty name in the list".into()),
+                "guard_trusted" if word.contains(['<', '>', '"']) => {
+                    return Err(format!("`{word}`: write a name or an address, without < > and quotes"));
+                }
+                "guard_base" => branch(word)?,
+                "guard_allow" if !crate::guard::is_id(word) => {
+                    return Err(format!("`{word}` is not a full commit id (40 or 64 of 0-9 and a-f)"));
+                }
+                _ => word.to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The full name of a branch. A short name is one of another repository: a tag or a
+/// local branch with the same name must not take its place.
+fn branch(v: &str) -> Result<String, String> {
+    let odd = |c: char| c.is_whitespace() || c.is_control() || "~^:?*[\\\"".contains(c);
+    if v.contains(odd)
+        || v.contains("..")
+        || v.contains("@{")
+        || v.split('/').any(|p| p.is_empty() || p.starts_with('-'))
+    {
+        return Err(format!("`{v}` is not the name of a branch"));
+    }
+    match v.split_once('/') {
+        Some(("refs", _)) => Ok(v.into()),
+        Some(_) => Ok(format!("refs/remotes/{v}")),
+        None => Err(format!("`{v}`: write origin/{v}, or refs/heads/{v} for the branch of your own copy")),
     }
 }
 
@@ -603,6 +687,38 @@ mod tests {
         assert_eq!(size("0", 9), Ok(Some(0)));
         for bad in ["", "G", "-1", "101%", "8X", "99999999999T", "1.5G"] {
             assert!(size(bad, 9).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_guard() {
+        assert_eq!(cfg("", &[]).unwrap().guard, None);
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let text = format!(
+            "guard_trusted = Ann Lee, ann@example.com\nguard_trusted = bob@example.com # new\n\
+             guard_base = origin/main, refs/heads/main\nguard_allow = {id}"
+        );
+        let g = cfg(&text, &[]).unwrap().guard.unwrap();
+        assert_eq!(g.trusted, ["Ann Lee", "ann@example.com", "bob@example.com"]);
+        assert_eq!(g.base, ["refs/remotes/origin/main", "refs/heads/main"]);
+        assert_eq!(g.allow, [id]);
+        assert_eq!(cfg(&format!("{text}\nguard_trusted = off"), &[]).unwrap().guard, None);
+        // Not from the environment.
+        let c = cfg(&text, &[("BUILDQ_GUARD_TRUSTED", "off"), ("BUILDQ_GUARD_ALLOW", id)]).unwrap();
+        assert_eq!(c.guard, Some(g));
+        assert!(c.notes.iter().any(|n| n.contains("BUILDQ_GUARD_TRUSTED does nothing")), "{:?}", c.notes);
+        for bad in [
+            "guard_trusted =",
+            "guard_trusted = a,,b",
+            "guard_trusted = Ann <ann@example.com>",
+            "guard_truste = a",
+            "guard_base = origin/main",
+            "guard_trusted = a\nguard_base = main",
+            "guard_trusted = a\nguard_base = origin/*",
+            "guard_trusted = a\nguard_base = --all/x",
+            "guard_trusted = a\nguard_allow = 0123456",
+        ] {
+            assert!(cfg(bad, &[]).unwrap_err().contains("guard"), "{bad}");
         }
     }
 
