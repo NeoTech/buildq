@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0
+
+- A cluster: `buildq --anywhere COMMAND` runs on another machine of the network when
+  this one is full. `buildq cluster new` and `join` make the machines members,
+  `buildq cluster serve` lets one help, `buildq cluster service` starts that with the
+  system. Off until a machine has the secret of a cluster. README.md, "Extra machines",
+  says how, and what a stolen secret allows; CLUSTER.md says why it is built this way.
+  New settings: `cluster_guests`, `cluster_labels`, `cluster_name`, `cluster_peers`,
+  `cluster_port`, `cluster_bind`, `cluster_broadcast`, `cluster_dir`, `cluster_keep_days`,
+  `cluster_min_free_disk`, `cluster_env`. A project says in a file `.buildq` which of
+  its commands may go and what they need. New cargo feature `cluster`, with the crate
+  `snow`; `--no-default-features` builds without it.
+
 ## 0.5.2
 
 - `first_after`: a build that waited 60 minutes counts as one with `--first`, so newer

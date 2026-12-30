@@ -42,6 +42,25 @@ pub struct Job {
     /// Run the command in a container.
     pub boxed: Option<Boxed>,
     pub command: Vec<OsString>,
+    /// It may run on another machine of the cluster while this one is full.
+    #[cfg(feature = "cluster")]
+    pub there: Option<crate::cluster::Plan>,
+}
+
+/// What became of the wait in the queue.
+enum Turn {
+    Here,
+    GaveUp(Exit),
+    /// Another machine has a place for it.
+    #[cfg(feature = "cluster")]
+    There(Box<crate::cluster::Granted>),
+}
+
+/// How one stay in the queue ended.
+enum Stay {
+    Ended(Exit),
+    #[cfg(feature = "cluster")]
+    There(Box<crate::cluster::Granted>),
 }
 
 // ---- the start and the queue ---------------------------------------------------
@@ -85,6 +104,8 @@ fn cannot_run(job: &Job, e: &io::Error) -> Exit {
     sys::not_started(e)
 }
 
+// Without the cluster a build never comes back, so the loop runs once.
+#[cfg_attr(not(feature = "cluster"), allow(clippy::never_loop, unused_assignments))]
 fn keep(cfg: &Config, job: &Job, guard: &mut Guard) -> Result<Exit, String> {
     let mut live = Live::new(cfg.clone(), None);
     let shared = Shared::open(&cfg.dir)?;
@@ -92,49 +113,92 @@ fn keep(cfg: &Config, job: &Job, guard: &mut Guard) -> Result<Exit, String> {
     let text = job.boxed.as_ref().map(Boxed::label).unwrap_or_default() + &show_command(&job.command);
     let mut told = Told::new();
 
-    // Get a place in the table.
     let key = job.key.as_deref().map_or(0, key_hash);
-    let (slot, record) = loop {
-        let why = match shared.lock().map_err(|e| format!("lock: {e}"))? {
-            Some(g) => match shared.join(&g, job.first, key).map_err(|e| format!("state: {e}"))? {
-                Some(place) => break place,
-                None => (0, format!("all {SLOTS} places are taken")),
-            },
-            None => (NO_LOCK, FROZEN.to_string()),
-        };
-        told.waiting(why);
-        guard.wait([Wake::NEVER; 2], 200);
-        if let Some(exit) = guard.given_up() {
-            return Ok(exit);
-        }
-    };
-    let result = (|| {
-        let _ = sys::create_private(&shared.command_path(slot)).and_then(|mut f| {
-            let key = job.key.as_deref().unwrap_or("").replace(char::is_control, " ");
-            f.write_all(format!("{text}\n{key}\n").as_bytes())
-        });
-        let mut pool = Pool::new(&shared, slot, record, cfg)
-            .map_err(|e| format!("cannot make the job server in {}: {e}", cfg.dir.display()))?;
-        if let Some(exit) = wait_for_turn(&mut live, job, &shared, slot, &mut pool, guard, &mut told)? {
-            return Ok(exit);
-        }
-        let waited = arrived.elapsed();
-        told.started(waited);
-        let started = Instant::now();
-        let exit = run_command(&mut live, job, &mut pool, slot, guard);
-        if let Some(b) = &job.boxed {
-            b.remove();
-        }
-        let exit = exit?;
+    let note = |waited: Duration, ran: Duration, exit: Exit, text: &str| {
         if let Some(path) = &cfg.log {
-            if let Err(e) = log::append(path, waited, started.elapsed(), exit, job.key.as_deref(), &text) {
+            if let Err(e) = log::append(path, waited, ran, exit, job.key.as_deref(), text) {
                 say(&format!("cannot write the log {}: {e}", path.display()));
             }
         }
-        Ok(exit)
-    })();
-    shared.leave(slot);
-    result
+    };
+    #[cfg(feature = "cluster")]
+    let mut away = crate::cluster::Away::new(job.there.clone());
+    // A build that comes back from another machine has its old place in the order.
+    let mut again: Option<crate::state::Record> = None;
+    loop {
+        // Get a place in the table.
+        let (slot, record) = loop {
+            let why = match shared.lock().map_err(|e| format!("lock: {e}"))? {
+                Some(g) => match shared.join(&g, job.first, key, again.as_ref()).map_err(|e| format!("state: {e}"))? {
+                    Some(place) => break place,
+                    None => (0, format!("all {SLOTS} places are taken")),
+                },
+                None => (NO_LOCK, FROZEN.to_string()),
+            };
+            told.waiting(why);
+            guard.wait([Wake::NEVER; 2], 200);
+            if let Some(exit) = guard.given_up() {
+                return Ok(exit);
+            }
+        };
+        again = Some(record);
+        let result: Result<Stay, String> = (|| {
+            let _ = sys::create_private(&shared.command_path(slot)).and_then(|mut f| {
+                let key = job.key.as_deref().unwrap_or("").replace(char::is_control, " ");
+                f.write_all(format!("{text}\n{key}\n").as_bytes())
+            });
+            let mut pool = Pool::new(&shared, slot, record, cfg)
+                .map_err(|e| format!("cannot make the job server in {}: {e}", cfg.dir.display()))?;
+            let turn = wait_for_turn(
+                &mut live,
+                job,
+                &shared,
+                slot,
+                &mut pool,
+                guard,
+                &mut told,
+                #[cfg(feature = "cluster")]
+                &mut away,
+            )?;
+            match turn {
+                Turn::Here => {}
+                Turn::GaveUp(exit) => return Ok(Stay::Ended(exit)),
+                #[cfg(feature = "cluster")]
+                Turn::There(granted) => return Ok(Stay::There(granted)),
+            }
+            let waited = arrived.elapsed();
+            told.started(waited);
+            let started = Instant::now();
+            let exit = run_command(&mut live, job, &mut pool, slot, guard);
+            if let Some(b) = &job.boxed {
+                b.remove();
+            }
+            let exit = exit?;
+            note(waited, started.elapsed(), exit, &text);
+            Ok(Stay::Ended(exit))
+        })();
+        // Also before a run on another machine: there it has no place and no thread here.
+        shared.leave(slot);
+        match result? {
+            Stay::Ended(exit) => return Ok(exit),
+            #[cfg(feature = "cluster")]
+            Stay::There(granted) => {
+                let (waited, started) = (arrived.elapsed(), Instant::now());
+                let on = format!("on {}: {text}", granted.name());
+                if let Some(exit) = away.run(cfg, *granted, guard) {
+                    note(waited, started.elapsed(), exit, &on);
+                    return Ok(exit);
+                }
+            }
+        }
+    }
+}
+
+/// May a build that waits for this reason go to another machine? Not when it waits
+/// for its key or for the owner: these are wishes that count everywhere.
+#[cfg(feature = "cluster")]
+fn another_machine_helps(kind: u8) -> bool {
+    matches!(kind, 3 | 4 | 5 | 6 | 8 | 9 | 10 | 12)
 }
 
 const PAUSED: &str = "buildq is paused, no new build starts (go on: `buildq set paused off`, or p in `buildq top`)";
@@ -153,7 +217,8 @@ fn wait_for_turn(
     pool: &mut Pool,
     guard: &mut Guard,
     told: &mut Told,
-) -> Result<Option<Exit>, String> {
+    #[cfg(feature = "cluster")] away: &mut crate::cluster::Away,
+) -> Result<Turn, String> {
     let name = |s: usize| {
         let pid = shared.others(None).iter().find(|(i, _)| *i == s).map_or(0, |(_, r)| r.pid);
         let (command, _) = shared.command_and_key(s);
@@ -230,7 +295,9 @@ fn wait_for_turn(
                                         say(&format!("this build sees all processors: {e}"));
                                     }
                                 }
-                                return Ok(None);
+                                #[cfg(feature = "cluster")]
+                                away.stop();
+                                return Ok(Turn::Here);
                             }
                             only_thread = true;
                             (6, format!("all {} threads are in use", cfg.threads))
@@ -240,10 +307,17 @@ fn wait_for_turn(
             }
         };
         pool.set_hungry(only_thread);
+        let tick = pool.tick().min(500);
+        // The first of the two counts: the turn here, above, or a yes from there.
+        #[cfg(feature = "cluster")]
+        let tick = match away.look(&live.cfg, another_machine_helps(why.0)) {
+            Some(granted) => return Ok(Turn::There(granted)),
+            None => away.tick(tick),
+        };
         told.waiting(why);
-        guard.wait(pool.wakes(), pool.tick().min(500));
+        guard.wait(pool.wakes(), tick);
         if let Some(exit) = guard.given_up() {
-            return Ok(Some(exit));
+            return Ok(Turn::GaveUp(exit));
         }
     }
 }

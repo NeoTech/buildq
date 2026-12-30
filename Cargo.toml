@@ -1,6 +1,6 @@
 [package]
 name = "buildq"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Run several builds on one machine without letting them fight for processor and memory"
@@ -13,6 +13,15 @@ categories = ["command-line-utilities", "development-tools::build-utils"]
 [dependencies]
 ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm"] }
 sha2 = { version = "0.11", optional = true }
+# The Noise protocol, for the connections of the cluster. Only the parts for
+# Noise_NNpsk0_25519_ChaChaPoly_SHA256.
+snow = { version = "0.10.3", optional = true, default-features = false, features = [
+    "std",
+    "use-chacha20poly1305",
+    "use-curve25519",
+    "use-getrandom",
+    "use-sha2",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.169"
@@ -35,12 +44,14 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
-default = ["tui", "self-update"]
+default = ["tui", "self-update", "cluster"]
 # The live view, `buildq top`. Without both features, the only dependency is
 # libc, or windows-sys on Windows.
 tui = ["dep:ratatui"]
 # `buildq self-update`, with the releases on GitHub.
 self-update = ["dep:sha2"]
+# `buildq cluster` and `--anywhere`: builds on other machines (CLUSTER.md).
+cluster = ["dep:snow", "dep:sha2"]
 
 [lints.clippy]
 unwrap_used = "deny"

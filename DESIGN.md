@@ -465,6 +465,27 @@ A Ctrl-C in the first 0.5 s may not reach the command, so then buildq ends it.
 signal. So buildq cannot see that the command was killed, and leaves what it had
 started. On unix it ends that too.
 
+## 12. The cluster
+
+[CLUSTER.md](CLUSTER.md) has the design. What it changes in the parts above:
+
+- **The queue.** A build that goes to another machine leaves its record, as a build that
+  ends. If the other machine does not bring it to an end, it joins again with the number
+  that it had. That is safe: the counter only grows, so nobody else has that number, and
+  the build is in the table at most once because it left before. `leave` now also frees
+  the lock of the record, as its last step: the files of the record are gone before
+  somebody else can take it.
+- **Nothing else.** A helper starts `buildq COMMAND` for a guest, so pool, brake and
+  limits are the code above. The serve program only reads the table to count the builds,
+  as `--status` does.
+- **A build that may go** has one thread more while it waits: it asks the other machines.
+  Without the secret file there is no such thread, no socket and no other file that is
+  read; a test compares the threads and sockets of a waiting build.
+- **The second buildq around a guest.** The serve program starts `buildq` for a guest
+  through one more buildq, which holds a pipe to the serve program and ends the build
+  when the pipe closes. So a serve program that is killed leaves no build behind, on each
+  system and without a signal from the kernel.
+
 ## Not done
 
 - One pool for several users.

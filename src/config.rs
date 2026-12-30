@@ -60,6 +60,8 @@ pub struct Config {
     pub box_args: String,
     /// None: code of everybody runs without a box.
     pub guard: Option<Guard>,
+    /// For builds on other machines. Does nothing without the secret of a cluster.
+    pub cluster: Cluster,
     /// A shell command whose output `buildq top` shows.
     pub top_command: Option<String>,
     /// Show only the lines that begin with this.
@@ -76,6 +78,33 @@ pub struct Config {
     pub written: [Option<usize>; 2],
     /// What is odd in the file but no reason to stop.
     pub notes: Vec<String>,
+}
+
+/// The settings of the cluster (see CLUSTER.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cluster {
+    /// For the announcements (UDP) and, if it is free, for the builds (TCP).
+    pub port: u16,
+    /// Machines that are asked directly: `host` or `host:port`.
+    pub peers: Vec<String>,
+    /// How many builds of other machines run here at once. None: `max_runs`.
+    pub guests: Option<usize>,
+    /// What this machine has that a project can ask for.
+    pub labels: Vec<String>,
+    /// How the other machines call this one. Empty: the name of the host.
+    pub name: String,
+    /// Where the announcements go.
+    pub broadcast: String,
+    /// The address on which this machine listens.
+    pub bind: String,
+    /// The copies of the trees of other machines.
+    pub dir: PathBuf,
+    /// A copy that nobody used for so many days is removed.
+    pub keep_days: u64,
+    /// No guest is taken with fewer free bytes on the disk of `dir`.
+    pub min_free_disk: u64,
+    /// More variables that may go to the other machine with a build.
+    pub env: Vec<String>,
 }
 
 /// Whose code may run outside a box.
@@ -130,6 +159,17 @@ const KEYS: &[(&str, &str)] = &[
     ("box_dir", "BUILDQ_BOX_DIR"),
     ("box_program", "BUILDQ_BOX_PROGRAM"),
     ("box_args", "BUILDQ_BOX_ARGS"),
+    ("cluster_port", "BUILDQ_CLUSTER_PORT"),
+    ("cluster_peers", "BUILDQ_CLUSTER_PEERS"),
+    ("cluster_guests", "BUILDQ_CLUSTER_GUESTS"),
+    ("cluster_labels", "BUILDQ_CLUSTER_LABELS"),
+    ("cluster_name", "BUILDQ_CLUSTER_NAME"),
+    ("cluster_broadcast", "BUILDQ_CLUSTER_BROADCAST"),
+    ("cluster_bind", "BUILDQ_CLUSTER_BIND"),
+    ("cluster_dir", "BUILDQ_CLUSTER_DIR"),
+    ("cluster_keep_days", "BUILDQ_CLUSTER_KEEP_DAYS"),
+    ("cluster_min_free_disk", "BUILDQ_CLUSTER_MIN_FREE_DISK"),
+    ("cluster_env", "BUILDQ_CLUSTER_ENV"),
     ("top_command", "BUILDQ_TOP_COMMAND"),
     ("top_filter", "BUILDQ_TOP_FILTER"),
     ("meminfo", "BUILDQ_MEMINFO"),
@@ -291,6 +331,19 @@ impl Config {
             box_program: "docker".into(),
             box_args: String::new(),
             guard: None,
+            cluster: Cluster {
+                port: 47110,
+                peers: Vec::new(),
+                guests: None,
+                labels: Vec::new(),
+                name: String::new(),
+                broadcast: "255.255.255.255".into(),
+                bind: "0.0.0.0".into(),
+                dir: sys::cache_home(env, home).unwrap_or_default().join("buildq").join("cluster"),
+                keep_days: 14,
+                min_free_disk: 10 << 30,
+                env: Vec::new(),
+            },
             top_command: None,
             top_filter: String::new(),
             meminfo: None,
@@ -385,7 +438,7 @@ impl Config {
         if c.dir.as_os_str().is_empty() {
             return Err("no place for the state files: set BUILDQ_DIR".into());
         }
-        for dir in [&mut c.dir, &mut c.box_dir] {
+        for dir in [&mut c.dir, &mut c.box_dir, &mut c.cluster.dir] {
             if dir.is_relative() {
                 *dir = std::env::current_dir().map_err(|e| format!("cannot find the current folder: {e}"))?.join(&*dir);
             }
@@ -440,6 +493,17 @@ impl Config {
             "box_dir" => self.box_dir = PathBuf::from(v),
             "box_program" => self.box_program = v.into(),
             "box_args" => self.box_args = v.into(),
+            "cluster_port" => self.cluster.port = number(v, 1, 65535)? as u16,
+            "cluster_peers" => self.cluster.peers = words(v)?,
+            "cluster_guests" => self.cluster.guests = Some(number(v, 0, MAX_THREADS)?),
+            "cluster_labels" => self.cluster.labels = words(v)?,
+            "cluster_name" => self.cluster.name = word(v)?,
+            "cluster_broadcast" => self.cluster.broadcast = word(v)?,
+            "cluster_bind" => self.cluster.bind = word(v)?,
+            "cluster_dir" => self.cluster.dir = PathBuf::from(v),
+            "cluster_keep_days" => self.cluster.keep_days = number(v, 1, 3650)? as u64,
+            "cluster_min_free_disk" => self.cluster.min_free_disk = size(v, 0)?.unwrap_or(0),
+            "cluster_env" => self.cluster.env = words(v)?,
             "top_command" => self.top_command = (v != "off").then(|| v.into()),
             "top_filter" => self.top_filter = v.into(),
             "meminfo" => self.meminfo = Some(PathBuf::from(v)),
@@ -498,6 +562,23 @@ fn branch(v: &str) -> Result<String, String> {
     }
 }
 
+/// A name without spaces or signs that a terminal or a list would read as its own.
+fn word(v: &str) -> Result<String, String> {
+    let plain = |c: char| c.is_alphanumeric() || "-_.:/@+".contains(c);
+    if v.is_empty() || v.chars().count() > 255 || !v.chars().all(plain) {
+        return Err(format!("`{}` is not a plain name", crate::snapshot::clean(v)));
+    }
+    Ok(v.into())
+}
+
+/// Plain names with commas between them. Empty, or `off`: none.
+fn words(v: &str) -> Result<Vec<String>, String> {
+    if v.is_empty() || v == "off" {
+        return Ok(Vec::new());
+    }
+    v.split(',').map(|w| word(w.trim())).collect()
+}
+
 fn number(v: &str, min: usize, max: usize) -> Result<usize, String> {
     match v.parse::<usize>() {
         Ok(n) if (min..=max).contains(&n) => Ok(n),
@@ -553,6 +634,12 @@ fn switch(v: &str) -> Result<bool, String> {
         "off" | "false" | "no" | "0" => Ok(false),
         _ => Err(format!("`{v}` is not `on` or `off`")),
     }
+}
+
+/// A number of bytes, as `8G` or `512M`.
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+pub fn bytes(v: &str) -> Result<u64, String> {
+    size(v, 0)?.ok_or_else(|| "`off` is not a size".into())
 }
 
 /// `8G`, `512M`, `20%` (of the memory of the machine), plain bytes, or `off`.
@@ -748,6 +835,27 @@ mod tests {
             "guard_trusted = a\nguard_allow = 0123456",
         ] {
             assert!(cfg(bad, &[]).unwrap_err().contains("guard"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_cluster() {
+        let c = cfg("", &[]).unwrap().cluster;
+        assert_eq!((c.port, c.guests, c.keep_days, c.min_free_disk), (47110, None, 14, 10 << 30));
+        let text =
+            "cluster_peers = 10.0.0.2, big-box:4000\ncluster_labels = gtk\ncluster_guests = 0\ncluster_port = 4000";
+        let c = cfg(text, &[("BUILDQ_CLUSTER_NAME", "left")]).unwrap().cluster;
+        assert_eq!((c.peers, c.labels), (vec!["10.0.0.2".to_string(), "big-box:4000".into()], vec!["gtk".to_string()]));
+        assert_eq!((c.guests, c.port, c.name.as_str()), (Some(0), 4000, "left"));
+        assert_eq!(cfg("cluster_peers = off", &[]).unwrap().cluster.peers, Vec::<String>::new());
+        for bad in [
+            "cluster_port = 0",
+            "cluster_port = 70000",
+            "cluster_peers = a b",
+            "cluster_name = a\tb",
+            "cluster_keep_days = 0",
+        ] {
+            assert!(cfg(bad, &[]).unwrap_err().contains("cluster"), "{bad}");
         }
     }
 

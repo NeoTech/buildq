@@ -23,6 +23,9 @@ You need Linux, macOS or Windows (there with the `sh` of Git in the PATH). These
   earlier, start the workflow "release" by hand on your branch. It publishes nothing then.
 - `examples/stand_in.rs` is a part of the tests: a stand-in build for macOS, where
   bash is too old for the script that Linux uses, and for Windows.
+- `tests/cluster.rs` starts several "machines" on one computer. They talk over the
+  loopback address only, each with its own UDP port. It needs Linux, and takes one to
+  three minutes.
 - One test is about the memory limit. Without a systemd user session it cannot
   check it and passes.
 - To try the program by hand without touching your own pool, set `BUILDQ_DIR`,
@@ -32,7 +35,7 @@ You need Linux, macOS or Windows (there with the `sh` of Git in the PATH). These
 
 - **No new dependency without a reason.** The core needs only `libc`, or
   `windows-sys` on Windows. The view may
-  use `ratatui`, behind the feature `tui`. Say in the pull request why the new one
+  use `ratatui`, behind the feature `tui`, and the cluster `snow`, behind `cluster`. Say in the pull request why the new one
   is worth it.
 - No panic on anything that a user can cause. The lints in `Cargo.toml` refuse
   `unwrap`, `expect` and indexing outside the tests.

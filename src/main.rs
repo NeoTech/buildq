@@ -3,6 +3,8 @@
 
 mod boxed;
 mod brake;
+#[cfg(feature = "cluster")]
+mod cluster;
 mod config;
 mod guard;
 mod idle;
@@ -46,7 +48,7 @@ mod cli {
 
     use crate::boxed::{self, Boxed};
     use crate::config::{environment, Config, Machine};
-    use crate::guard::{self, Asked};
+    use crate::guard;
     use crate::run::{self, Job};
     use crate::{settings, status, sys};
 
@@ -55,6 +57,8 @@ Run builds so that they share the processor and the memory.
 
   buildq [--first] [--key NAME] [--] COMMAND...
   buildq --box COMMIT [--clean] [--first] [--key NAME] [--] COMMAND...
+  buildq --anywhere [--result PATH] [--first] [--key NAME] [--] COMMAND...
+  buildq cluster [new | join | serve | code | leave]
   buildq --status
   buildq top [--once]
   buildq set [NAME VALUE]
@@ -64,6 +68,9 @@ Run builds so that they share the processor and the memory.
   --key NAME    never run two builds with the same NAME at the same time
   --box COMMIT  run in a container, with the files of COMMIT and no network
   --clean       with --box: begin with an empty box
+  --anywhere    run on another machine of the cluster while this one is full
+  --result PATH with --anywhere: bring this file or folder back; several times
+  cluster       several machines share the waiting builds: buildq cluster --help
   --status      show the running and the waiting builds
   top           watch all builds live; --once prints one picture and ends
   set           show the settings, or change one in the config file
@@ -84,7 +91,20 @@ To run a program with the name of one of these: buildq -- top
         Top { once: bool },
         Set(Option<(String, String)>),
         Update { check: bool },
-        Run { first: bool, key: Option<String>, commit: Option<String>, clean: bool, command: Vec<OsString> },
+        Cluster(Vec<String>),
+        Run(Asked),
+    }
+
+    /// A build as the command line names it.
+    #[derive(Debug, Default, PartialEq)]
+    struct Asked {
+        first: bool,
+        key: Option<String>,
+        commit: Option<String>,
+        clean: bool,
+        anywhere: bool,
+        results: Vec<String>,
+        command: Vec<OsString>,
     }
 
     pub fn start(args: Vec<OsString>) -> Result<sys::Exit, String> {
@@ -92,6 +112,10 @@ To run a program with the name of one of these: buildq -- top
             return Ok(exit);
         }
         if let Some(ended) = boxed::enter(&args) {
+            return ended;
+        }
+        #[cfg(feature = "cluster")]
+        if let Some(ended) = crate::cluster::enter(&args) {
             return ended;
         }
         let ask = parse(args)?;
@@ -108,21 +132,46 @@ To run a program with the name of one of these: buildq -- top
             }
         }
         let machine = Machine::here();
-        if let Ask::Run { first, key, commit, clean, command } = ask {
+        if let Ask::Run(Asked { first, key, commit, clean, anywhere, results, command }) = ask {
             let cfg = Config::load(&environment, &machine)?;
             for n in &cfg.notes {
                 crate::say(n);
             }
             if commit.is_none() {
-                let asked = Asked { first, key: key.as_deref(), command: &command };
+                let asked = guard::Asked { first, key: key.as_deref(), command: &command };
                 if let Err(e) = guard::check(&cfg, &asked) {
                     crate::say(&e);
                     return Ok(sys::Exit::with(guard::REFUSED));
                 }
             }
+            // After the guard: code that is not trusted is never sent away.
+            #[cfg(feature = "cluster")]
+            let there = crate::cluster::plan(&cfg, anywhere, &results, &command, commit.is_some());
+            // Without the cluster the build runs here, as it does when no machine helps.
+            #[cfg(not(feature = "cluster"))]
+            let _ = (anywhere, results);
             let boxed = commit.map(|c| Boxed::new(&cfg, &c, clean, key.as_deref())).transpose()?;
             let key = key.or_else(|| boxed.as_ref().map(|b| b.key().to_string()));
-            return run::run(&cfg, &Job { first, key, boxed, command });
+            return run::run(
+                &cfg,
+                &Job {
+                    first,
+                    key,
+                    boxed,
+                    command,
+                    #[cfg(feature = "cluster")]
+                    there,
+                },
+            );
+        }
+        if let Ask::Cluster(words) = &ask {
+            #[cfg(feature = "cluster")]
+            return crate::cluster::command(&Config::load(&environment, &machine)?, words);
+            #[cfg(not(feature = "cluster"))]
+            {
+                let _ = words;
+                return Err("this buildq was built without the feature `cluster`".into());
+            }
         }
         // The views also work when the file has a mistake.
         let (cfg, error) = Config::load_anyway(&environment, &machine)?;
@@ -146,7 +195,7 @@ To run a program with the name of one of these: buildq -- top
     }
 
     fn parse(args: Vec<OsString>) -> Result<Ask, String> {
-        let (mut first, mut key, mut commit, mut clean) = (false, None, None, false);
+        let mut asked = Asked::default();
         if args.first().is_some_and(|a| a == "top") {
             return match args.get(1) {
                 None => Ok(Ask::Top { once: false }),
@@ -162,6 +211,10 @@ To run a program with the name of one of these: buildq -- top
                 _ => Err("use `buildq set NAME VALUE`, or `buildq set` for a list".into()),
             };
         }
+        if args.first().is_some_and(|a| a == "cluster") {
+            let words: Option<Vec<String>> = args.iter().skip(1).map(|a| a.to_str().map(String::from)).collect();
+            return words.map(Ask::Cluster).ok_or_else(|| "cluster: a word that is not UTF-8".into());
+        }
         if args.first().is_some_and(|a| a == "self-update") {
             return match args.get(1) {
                 None => Ok(Ask::Update { check: false }),
@@ -173,36 +226,44 @@ To run a program with the name of one of these: buildq -- top
         while let Some(a) = args.next_if(|a| a.as_encoded_bytes().starts_with(b"-")) {
             match a.to_str() {
                 Some("--") => break,
-                Some("--first") => first = true,
+                Some("--first") => asked.first = true,
                 Some("--key") => match args.next().and_then(|k| k.into_string().ok()) {
-                    Some(k) if !k.is_empty() => key = Some(k),
+                    Some(k) if !k.is_empty() => asked.key = Some(k),
                     _ => return Err("--key needs a name".into()),
                 },
                 Some("--box") => match args.next().and_then(|c| c.into_string().ok()) {
-                    Some(c) if !c.is_empty() => commit = Some(c),
+                    Some(c) if !c.is_empty() => asked.commit = Some(c),
                     _ => return Err("--box needs a commit".into()),
                 },
-                Some("--clean") => clean = true,
+                Some("--clean") => asked.clean = true,
+                Some("--anywhere") => asked.anywhere = true,
+                Some("--result") => match args.next().and_then(|p| p.into_string().ok()) {
+                    Some(p) if !p.is_empty() => asked.results.push(p),
+                    _ => return Err("--result needs a path inside the tree".into()),
+                },
                 Some("--status") => return Ok(Ask::Status),
                 Some("--help" | "-h") => return Ok(Ask::Print(HELP.into())),
                 Some("--version" | "-V") => return Ok(Ask::Print(format!("buildq {}\n", env!("CARGO_PKG_VERSION")))),
                 Some(o) if o.starts_with("--key=") && o.len() > 6 => {
-                    key = o.strip_prefix("--key=").map(String::from);
+                    asked.key = o.strip_prefix("--key=").map(String::from);
                 }
                 Some(o) if o.starts_with("--box=") && o.len() > 6 => {
-                    commit = o.strip_prefix("--box=").map(String::from);
+                    asked.commit = o.strip_prefix("--box=").map(String::from);
+                }
+                Some(o) if o.starts_with("--result=") && o.len() > 9 => {
+                    asked.results.extend(o.strip_prefix("--result=").map(String::from));
                 }
                 _ => return Err(format!("unknown option {}; try buildq --help", a.to_string_lossy())),
             }
         }
-        let command: Vec<OsString> = args.collect();
-        if command.is_empty() {
+        asked.command = args.collect();
+        if asked.command.is_empty() {
             return Err("no command; try buildq --help".into());
         }
-        if clean && commit.is_none() {
+        if asked.clean && asked.commit.is_none() {
             return Err("--clean works only with --box".into());
         }
-        Ok(Ask::Run { first, key, commit, clean, command })
+        Ok(Ask::Run(asked))
     }
 
     #[cfg(test)]
@@ -214,13 +275,12 @@ To run a program with the name of one of these: buildq -- top
         }
 
         fn job(first: bool, key: Option<&str>, command: &str) -> Result<Ask, String> {
-            Ok(Ask::Run {
+            Ok(Ask::Run(Asked {
                 first,
                 key: key.map(String::from),
-                commit: None,
-                clean: false,
                 command: command.split_whitespace().map(OsString::from).collect(),
-            })
+                ..Asked::default()
+            }))
         }
 
         #[test]
@@ -241,11 +301,26 @@ To run a program with the name of one of these: buildq -- top
         #[test]
         fn a_box() {
             let of = |text| match p(text) {
-                Ok(Ask::Run { commit, clean, .. }) => commit.map(|c| (c, clean)),
+                Ok(Ask::Run(Asked { commit, clean, .. })) => commit.map(|c| (c, clean)),
                 _ => None,
             };
             assert_eq!(of("--box HEAD make"), Some(("HEAD".into(), false)));
             assert_eq!(of("--clean --box=a1 make"), Some(("a1".into(), true)));
+        }
+
+        #[test]
+        fn another_machine() {
+            let a = match p("--anywhere --result out/a --result=b.xml --key k make all") {
+                Ok(Ask::Run(a)) => a,
+                _ => Asked::default(),
+            };
+            assert!(a.anywhere && a.key.as_deref() == Some("k"));
+            assert_eq!(a.results, ["out/a", "b.xml"]);
+            assert_eq!(a.command, ["make", "all"]);
+            assert_eq!(p("cluster"), Ok(Ask::Cluster(Vec::new())));
+            assert_eq!(p("cluster join"), Ok(Ask::Cluster(vec!["join".into()])));
+            assert_eq!(p("-- cluster up"), job(false, None, "cluster up"));
+            assert!(p("--result make").is_err() && p("--result= make").is_err());
         }
 
         #[test]

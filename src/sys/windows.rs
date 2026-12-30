@@ -30,7 +30,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, STATUS_CONTROL_C_EXIT, WAIT_ABANDONED,
     WAIT_FAILED, WAIT_OBJECT_0,
 };
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "cluster"))]
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::Storage::FileSystem::{
     LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
@@ -200,11 +200,65 @@ pub fn load() -> Option<[f64; 3]> {
 }
 
 /// Bytes that a normal user can still write on the disk of `p`.
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "tui", feature = "cluster"))]
 pub fn disk_free(p: &Path) -> Option<u64> {
     let mut free = 0u64;
     let none = std::ptr::null_mut();
     check(unsafe { GetDiskFreeSpaceExW(wide(p.as_os_str()).as_ptr(), &mut free, none, none) }).ok().map(|()| free)
+}
+
+// ---- for the cluster ---------------------------------------------------------
+
+/// Characters that a file name from another machine must not have here. With a
+/// `:` a name could mean another drive.
+#[cfg(feature = "cluster")]
+pub const ODD_IN_NAMES: &[char] = &[':', '*', '?', '"', '<', '>', '|'];
+
+/// The name of this machine in its network.
+#[cfg(feature = "cluster")]
+pub fn host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().filter(|n| !n.is_empty())
+}
+
+/// The profile of a user is closed to other users by inheritance. Not checked.
+#[cfg(feature = "cluster")]
+pub fn only_owner_reads(p: &Path) -> io::Result<bool> {
+    std::fs::metadata(p).map(|_| true)
+}
+
+/// Windows has no such bit: the ending of the name says it.
+#[cfg(feature = "cluster")]
+pub fn is_executable(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(feature = "cluster")]
+pub fn set_executable(_: &Path, _: bool) -> io::Result<()> {
+    Ok(())
+}
+
+/// Needs the developer mode of Windows, or the right to make links.
+#[cfg(feature = "cluster")]
+pub fn make_link(to: &Path, at: &Path) -> io::Result<()> {
+    std::os::windows::fs::symlink_file(to, at)
+}
+
+/// A UDP socket on this port. Only one program of the machine can have it.
+#[cfg(feature = "cluster")]
+pub fn udp_shared(port: u16) -> io::Result<std::net::UdpSocket> {
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+}
+
+/// Windows has no signals: the caller ends the process.
+#[cfg(feature = "cluster")]
+pub fn pass_signal(_pid: u32, _number: i32) -> bool {
+    false
+}
+
+/// How a process ended.
+#[cfg(feature = "cluster")]
+pub fn code_of(status: std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(crate::run::FAILED)
 }
 
 // ---- where the files are -----------------------------------------------------

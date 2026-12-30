@@ -44,6 +44,15 @@ impl Exit {
         Exit(How::Code(code))
     }
 
+    /// The signal that ended it, or that asks it to end.
+    #[cfg(feature = "cluster")]
+    pub fn signal(self) -> Option<i32> {
+        match self.0 {
+            How::Code(_) => None,
+            How::Signal(s) => Some(s),
+        }
+    }
+
     /// As a shell shows it: 128 and the number of the signal, if one ended it.
     pub fn code(self) -> i32 {
         match self.0 {

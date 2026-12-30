@@ -110,6 +110,10 @@ pub fn load() -> Option<[f64; 3]> {
     super::load_line(&std::fs::read_to_string("/proc/loadavg").ok()?)
 }
 
+/// Several sockets of one machine get the same port, and each hears a broadcast.
+#[cfg(feature = "cluster")]
+pub(super) const SHARE_A_PORT: &[libc::c_int] = &[libc::SO_REUSEADDR];
+
 /// The folder that the system makes for the running programs of this user.
 pub(super) fn run_folder() -> Option<PathBuf> {
     Some(PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }))).filter(|r| r.is_dir())
